@@ -4,6 +4,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -13,6 +14,7 @@ from chat_alpaca.historical_data import (
     AlpacaHistoricalProvider,
     BarValue,
     CsvHistoricalImporter,
+    DailyBarValidator,
     DatasetValidationError,
     HistoricalDataService,
     HistoricalRequest,
@@ -20,6 +22,7 @@ from chat_alpaca.historical_data import (
     ProviderDataset,
     SqlHistoricalDataRepository,
 )
+from chat_alpaca.market_calendar import market_session_index
 from chat_alpaca.models import DailyBar, MarketDataset, ProxyAssignment
 
 
@@ -121,6 +124,163 @@ def test_alpaca_dataset_persistence_and_provenance(session) -> None:
     persisted_text = dataset.request_metadata
     assert "key-do-not-store" not in persisted_text
     assert "secret-do-not-store" not in persisted_text
+
+
+@pytest.mark.parametrize(
+    "vwap",
+    [Decimal("0"), Decimal("-5"), Decimal("Infinity"), "not-numeric"],
+)
+def test_validator_normalizes_invalid_vwap_without_losing_ohlc(vwap: object) -> None:
+    source = _bar("ABC", date(2026, 1, 5))
+    result = DailyBarValidator().validate((BarValue(**{**source.__dict__, "vwap": vwap}),))
+
+    assert len(result.bars) == 1
+    assert result.bars[0].close == Decimal("10")
+    assert result.bars[0].vwap is None
+    assert not result.exclusions
+    assert any("ABC 2026-01-05: vwap" in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize("vwap", [None, float("nan")])
+def test_alpaca_adapter_preserves_missing_vwap(vwap: object) -> None:
+    index = pd.MultiIndex.from_tuples(
+        [("ABC", pd.Timestamp("2026-01-05", tz="UTC"))],
+        names=["symbol", "timestamp"],
+    )
+    frame = pd.DataFrame(
+        {
+            "open": [9.0],
+            "high": [11.0],
+            "low": [8.0],
+            "close": [10.0],
+            "vwap": [vwap],
+        },
+        index=index,
+    )
+
+    bars = AlpacaHistoricalProvider._bars(frame, ("ABC",))
+    result = DailyBarValidator().validate(bars)
+
+    assert len(result.bars) == 1
+    assert result.bars[0].vwap is None
+    assert not result.warnings
+    assert not result.exclusions
+
+
+def test_alpaca_adapter_defers_invalid_optional_fields_to_validator() -> None:
+    index = pd.MultiIndex.from_tuples(
+        [("ABC", pd.Timestamp("2026-01-05", tz="UTC"))],
+        names=["symbol", "timestamp"],
+    )
+    frame = pd.DataFrame(
+        {
+            "open": [9.0],
+            "high": [11.0],
+            "low": [8.0],
+            "close": [10.0],
+            "volume": ["not-volume"],
+            "trade_count": ["not-count"],
+            "vwap": ["not-vwap"],
+        },
+        index=index,
+    )
+
+    result = DailyBarValidator().validate(AlpacaHistoricalProvider._bars(frame, ("ABC",)))
+
+    assert len(result.bars) == 1
+    assert result.bars[0].close == Decimal("10.0")
+    assert result.bars[0].volume is None
+    assert result.bars[0].trade_count is None
+    assert result.bars[0].vwap is None
+    assert not result.exclusions
+    assert {warning.split(": ", 1)[1].split()[0] for warning in result.warnings} == {
+        "trade_count",
+        "volume",
+        "vwap",
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("volume", Decimal("-1")),
+        ("volume", Decimal("Infinity")),
+        ("volume", "invalid"),
+        ("trade_count", -1),
+        ("trade_count", float("inf")),
+        ("trade_count", "invalid"),
+    ],
+)
+def test_validator_normalizes_invalid_ancillary_counts(field: str, value: object) -> None:
+    source = _bar("ABC", date(2026, 1, 5))
+    result = DailyBarValidator().validate((BarValue(**{**source.__dict__, field: value}),))
+
+    assert len(result.bars) == 1
+    assert getattr(result.bars[0], field) is None
+    assert not result.exclusions
+    assert any(field in warning for warning in result.warnings)
+
+
+def test_provider_persists_valid_sibling_when_an_essential_bar_is_invalid(session) -> None:
+    index = pd.MultiIndex.from_tuples(
+        [
+            ("GOOD", pd.Timestamp("2026-01-05", tz="UTC")),
+            ("BAD", pd.Timestamp("2026-01-05", tz="UTC")),
+        ],
+        names=["symbol", "timestamp"],
+    )
+    frame = pd.DataFrame(
+        {
+            "open": [9.0, 9.0],
+            "high": [11.0, 8.0],
+            "low": [8.0, 7.0],
+            "close": [10.0, 10.0],
+            "volume": [1000, 1000],
+            "trade_count": [50, 50],
+            "vwap": [0.0, 9.8],
+        },
+        index=index,
+    )
+    client = SimpleNamespace(get_stock_bars=lambda _request: SimpleNamespace(df=frame))
+    settings = SimpleNamespace(
+        alpaca_data_feed="iex",
+        alpaca_configured=True,
+        alpaca_api_key="test-key",
+        alpaca_secret_key="test-secret",
+    )
+    provider = AlpacaHistoricalProvider(client, settings, requests_per_minute=0)
+    repository = SqlHistoricalDataRepository(session)
+
+    persisted = repository.persist(
+        provider.fetch(HistoricalRequest(("BAD", "GOOD"), date(2026, 1, 5), date(2026, 1, 5)))
+    )
+    result = repository.coverage(
+        HistoricalRequest(("BAD", "GOOD"), date(2026, 1, 5), date(2026, 1, 5))
+    )
+    dataset = session.get(MarketDataset, persisted.dataset_id)
+
+    assert list(result.data["GOOD"].dropna()) == [10.0]
+    assert result.data["BAD"].isna().all()
+    assert result.missing_symbols == ("BAD",)
+    assert session.scalar(select(func.count()).select_from(DailyBar)) == 1
+    assert dataset is not None
+    warnings = json.loads(dataset.validation_warnings)
+    assert any("GOOD 2026-01-05: vwap" in warning for warning in warnings)
+    assert any("BAD 2026-01-05: OHLC" in warning for warning in warnings)
+
+
+def test_duplicate_provider_bar_is_excluded_without_losing_unique_siblings() -> None:
+    day = date(2026, 1, 5)
+    result = DailyBarValidator().validate(
+        (_bar("ABC", day, "10"), _bar("ABC", day, "11"), _bar("XYZ", day, "20"))
+    )
+
+    assert [(bar.symbol, bar.close) for bar in result.bars] == [
+        ("ABC", Decimal("10")),
+        ("XYZ", Decimal("20")),
+    ]
+    assert len(result.exclusions) == 1
+    assert "Duplicate daily bar for ABC" in result.exclusions[0]
 
 
 def test_incremental_refresh_fetches_only_missing_range(session) -> None:
@@ -329,6 +489,41 @@ def test_invalid_csv_is_rejected(session, content: bytes, message: str) -> None:
         importer.import_bytes(content, adjustment=PriceAdjustment.RAW)
 
 
+def test_essential_invalid_csv_row_rejects_file_atomically(session) -> None:
+    content = (
+        b"Symbol,Date,Open,High,Low,Close,Volume\n"
+        b"GOOD,2026-01-05,9,11,8,10,100\n"
+        b"BAD,2026-01-05,9,8,7,10,100\n"
+    )
+    importer = CsvHistoricalImporter(SqlHistoricalDataRepository(session))
+
+    with pytest.raises(DatasetValidationError, match="CSV import rejected.*BAD.*OHLC"):
+        importer.import_bytes(content, adjustment=PriceAdjustment.RAW)
+
+    assert session.scalar(select(func.count()).select_from(MarketDataset)) == 0
+    assert session.scalar(select(func.count()).select_from(DailyBar)) == 0
+
+
+def test_csv_optional_fields_are_normalized_with_persisted_warnings(session) -> None:
+    content = (
+        b"Symbol,Date,Open,High,Low,Close,Volume,Trade Count,VWAP\n"
+        b"ABC,2026-01-05,9,11,8,10,invalid,-1,0\n"
+    )
+    importer = CsvHistoricalImporter(SqlHistoricalDataRepository(session))
+
+    persisted = importer.import_bytes(content, adjustment=PriceAdjustment.RAW)
+    dataset = session.get(MarketDataset, persisted.dataset_id)
+    bar = session.scalar(select(DailyBar))
+
+    assert dataset is not None
+    assert bar is not None
+    assert bar.close == Decimal("10.00000000")
+    assert bar.volume is None
+    assert bar.trade_count is None
+    assert bar.vwap is None
+    assert len(json.loads(dataset.validation_warnings)) == 3
+
+
 def test_csv_requires_explicit_adjustment_metadata(session) -> None:
     importer = CsvHistoricalImporter(SqlHistoricalDataRepository(session))
 
@@ -396,3 +591,76 @@ def test_stale_complete_coverage_refreshes_only_trailing_range(session) -> None:
     assert [(item.start, item.end) for item in provider.requests] == [
         (date(2026, 1, 5), date(2026, 1, 5))
     ]
+
+
+@pytest.mark.parametrize(
+    ("now", "last_session"),
+    [
+        (datetime(2026, 7, 26, 12, tzinfo=ZoneInfo("America/New_York")), date(2026, 7, 24)),
+        (datetime(2026, 7, 3, 18, tzinfo=ZoneInfo("America/New_York")), date(2026, 7, 2)),
+    ],
+)
+def test_refresh_ends_at_last_completed_exchange_session(
+    session, now: datetime, last_session: date
+) -> None:
+    request_start = last_session - timedelta(days=7)
+    cached_bars = tuple(
+        _bar("ABC", timestamp.date())
+        for timestamp in market_session_index(
+            request_start,
+            last_session,
+            now=now,
+            completed_only=False,
+        )
+    )
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(
+        ProviderDataset(
+            **{
+                **_dataset(cached_bars).__dict__,
+                "retrieved_at": now.astimezone(timezone.utc) - timedelta(days=2),
+            }
+        )
+    )
+    provider = _Provider()
+    service = HistoricalDataService(
+        repository,
+        provider,
+        stale_after=timedelta(hours=1),
+        clock=lambda: now,
+    )
+
+    result = service.get(HistoricalRequest(("ABC",), request_start, now.date()))
+
+    assert result.usable
+    assert result.coverage_end == last_session
+    assert [(item.start, item.end) for item in provider.requests] == [(last_session, last_session)]
+
+
+def test_refresh_is_skipped_when_cache_is_ahead_of_completed_cutoff(session) -> None:
+    now = datetime(2026, 7, 24, 10, tzinfo=ZoneInfo("America/New_York"))
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(
+        ProviderDataset(
+            **{
+                **_dataset(
+                    (
+                        _bar("ABC", date(2026, 7, 23)),
+                        _bar("ABC", date(2026, 7, 24)),
+                    )
+                ).__dict__,
+                "retrieved_at": now.astimezone(timezone.utc) - timedelta(days=2),
+            }
+        )
+    )
+    provider = _Provider()
+
+    result = HistoricalDataService(
+        repository,
+        provider,
+        stale_after=timedelta(hours=1),
+        clock=lambda: now,
+    ).get(HistoricalRequest(("ABC",), date(2026, 7, 23), date(2026, 7, 24)))
+
+    assert provider.requests == []
+    assert result.coverage_end == date(2026, 7, 24)

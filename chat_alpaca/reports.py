@@ -224,13 +224,25 @@ def comparison_acquisition_plan(
     )
 
 
-def acquire_historical_data(request: HistoricalDataRequest) -> pd.DataFrame:
+def acquire_historical_data(
+    request: HistoricalDataRequest, *, refresh: bool = True
+) -> pd.DataFrame:
     """Execute the request's explicit adjustment policy outside the UI layer."""
     if not request.symbols:
         return pd.DataFrame()
     if request.price_policy == "benchmark_total_return":
-        return get_benchmark_daily_closes(list(request.symbols), request.start, request.end)
-    return get_daily_closes(list(request.symbols), request.start, request.end)
+        return get_benchmark_daily_closes(
+            list(request.symbols),
+            request.start,
+            request.end,
+            refresh=refresh,
+        )
+    return get_daily_closes(
+        list(request.symbols),
+        request.start,
+        request.end,
+        refresh=refresh,
+    )
 
 
 def _summed(values: list[float | None]) -> float | None:

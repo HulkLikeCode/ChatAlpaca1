@@ -7,7 +7,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
@@ -24,7 +24,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
 from chat_alpaca.config import Settings, get_settings
-from chat_alpaca.market_calendar import market_session_index
+from chat_alpaca.market_calendar import completed_session_cutoff, market_session_index
 from chat_alpaca.models import DailyBar, Instrument, MarketDataset, ProxyAssignment
 from chat_alpaca.portfolio_service import normalize_symbol
 
@@ -80,6 +80,15 @@ class BarValue:
     volume: Decimal | None = None
     trade_count: int | None = None
     vwap: Decimal | None = None
+
+
+@dataclass(frozen=True)
+class DailyBarValidationResult:
+    """Validated bars plus non-fatal normalization and exclusion diagnostics."""
+
+    bars: tuple[BarValue, ...]
+    warnings: tuple[str, ...]
+    exclusions: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -190,41 +199,73 @@ def _decimal(value: Any, field_name: str) -> Decimal:
 class DailyBarValidator:
     """Validate and normalize provider-neutral daily bars before persistence."""
 
-    def validate(self, bars: Sequence[BarValue]) -> tuple[BarValue, ...]:
+    def validate(self, bars: Sequence[BarValue]) -> DailyBarValidationResult:
         normalized: list[BarValue] = []
+        warnings: list[str] = []
+        exclusions: list[str] = []
         seen: set[tuple[str, date]] = set()
         for source_bar in bars:
-            symbol = normalize_symbol(source_bar.symbol)
-            if not symbol:
-                raise DatasetValidationError("Every daily bar requires a symbol.")
-            values = {
-                name: _decimal(getattr(source_bar, name), name)
-                for name in ("open", "high", "low", "close")
-            }
+            raw_symbol = source_bar.symbol
+            raw_date = source_bar.bar_date
+            symbol_label = "<missing symbol>" if _is_missing(raw_symbol) else str(raw_symbol)
+            date_label = "<missing date>" if _is_missing(raw_date) else str(raw_date)
+            identity = f"{symbol_label} {date_label}"
+            try:
+                if _is_missing(raw_symbol) or not str(raw_symbol).strip():
+                    raise DatasetValidationError("symbol is required.")
+                symbol = normalize_symbol(raw_symbol)
+                if not isinstance(raw_date, date) or isinstance(raw_date, datetime):
+                    raise DatasetValidationError("date is required and must be a calendar date.")
+                values = {
+                    name: _decimal(getattr(source_bar, name), name)
+                    for name in ("open", "high", "low", "close")
+                }
+            except (DatasetValidationError, ValueError, TypeError) as exc:
+                exclusions.append(f"{identity}: excluded daily bar because {exc}")
+                continue
             if any(value <= 0 for value in values.values()):
-                raise DatasetValidationError(
-                    f"{symbol} {source_bar.bar_date}: prices must be positive."
-                )
+                exclusions.append(f"{symbol} {source_bar.bar_date}: prices must be positive.")
+                continue
             if values["high"] < max(values.values()) or values["low"] > min(values.values()):
-                raise DatasetValidationError(
+                exclusions.append(
                     f"{symbol} {source_bar.bar_date}: OHLC values fall outside high/low bounds."
                 )
+                continue
             key = (symbol, source_bar.bar_date)
             if key in seen:
-                raise DatasetValidationError(
-                    f"Duplicate daily bar for {symbol} on {source_bar.bar_date}."
-                )
+                exclusions.append(f"Duplicate daily bar for {symbol} on {source_bar.bar_date}.")
+                continue
             seen.add(key)
-            volume = (
-                _decimal(source_bar.volume, "volume") if source_bar.volume is not None else None
+            volume = self._optional_decimal(
+                source_bar.volume,
+                field_name="volume",
+                symbol=symbol,
+                bar_date=source_bar.bar_date,
+                warnings=warnings,
             )
             if volume is not None and volume < 0:
-                raise DatasetValidationError("Volume cannot be negative.")
-            vwap = _decimal(source_bar.vwap, "vwap") if source_bar.vwap is not None else None
+                warnings.append(
+                    f"{symbol} {source_bar.bar_date}: volume was invalid and normalized to None."
+                )
+                volume = None
+            vwap = self._optional_decimal(
+                source_bar.vwap,
+                field_name="vwap",
+                symbol=symbol,
+                bar_date=source_bar.bar_date,
+                warnings=warnings,
+            )
             if vwap is not None and vwap <= 0:
-                raise DatasetValidationError("VWAP must be positive.")
-            if source_bar.trade_count is not None and source_bar.trade_count < 0:
-                raise DatasetValidationError("Trade count cannot be negative.")
+                warnings.append(
+                    f"{symbol} {source_bar.bar_date}: vwap was invalid and normalized to None."
+                )
+                vwap = None
+            trade_count = self._optional_trade_count(
+                source_bar.trade_count,
+                symbol=symbol,
+                bar_date=source_bar.bar_date,
+                warnings=warnings,
+            )
             normalized.append(
                 BarValue(
                     symbol=symbol,
@@ -234,11 +275,53 @@ class DailyBarValidator:
                     low=values["low"],
                     close=values["close"],
                     volume=volume,
-                    trade_count=source_bar.trade_count,
+                    trade_count=trade_count,
                     vwap=vwap,
                 )
             )
-        return tuple(sorted(normalized, key=lambda bar: (bar.symbol, bar.bar_date)))
+        return DailyBarValidationResult(
+            bars=tuple(sorted(normalized, key=lambda bar: (bar.symbol, bar.bar_date))),
+            warnings=tuple(warnings),
+            exclusions=tuple(exclusions),
+        )
+
+    @staticmethod
+    def _optional_decimal(
+        value: object,
+        *,
+        field_name: str,
+        symbol: str,
+        bar_date: date,
+        warnings: list[str],
+    ) -> Decimal | None:
+        if _is_missing(value):
+            return None
+        try:
+            return _decimal(value, field_name)
+        except DatasetValidationError:
+            warnings.append(
+                f"{symbol} {bar_date}: {field_name} was invalid and normalized to None."
+            )
+            return None
+
+    @staticmethod
+    def _optional_trade_count(
+        value: object,
+        *,
+        symbol: str,
+        bar_date: date,
+        warnings: list[str],
+    ) -> int | None:
+        if _is_missing(value):
+            return None
+        try:
+            parsed = Decimal(str(value))
+            if not parsed.is_finite() or parsed < 0 or parsed != parsed.to_integral_value():
+                raise ValueError
+            return int(parsed)
+        except (InvalidOperation, ValueError, TypeError):
+            warnings.append(f"{symbol} {bar_date}: trade_count was invalid and normalized to None.")
+            return None
 
 
 def _ranges(
@@ -303,8 +386,9 @@ class SqlHistoricalDataRepository:
             if duplicate is not None:
                 return PersistedDataset(duplicate.id, duplicate=True)
 
-        bars = self.validator.validate(dataset.bars)
-        warnings = tuple(dataset.warnings)
+        validation = self.validator.validate(dataset.bars)
+        bars = validation.bars
+        warnings = (*dataset.warnings, *validation.warnings, *validation.exclusions)
         coverage_dates = [bar.bar_date for bar in bars]
         metadata = sanitize_request_metadata(dataset.request_metadata)
         record = MarketDataset(
@@ -638,31 +722,22 @@ class AlpacaHistoricalProvider:
         timestamp_column = "timestamp" if "timestamp" in rows else rows.columns[0]
         result: list[BarValue] = []
         for row in rows.to_dict(orient="records"):
-            close = row["close"]
+            raw_timestamp = row.get(timestamp_column)
+            try:
+                bar_date: object = pd.Timestamp(raw_timestamp).date()
+            except (TypeError, ValueError):
+                bar_date = raw_timestamp
             result.append(
                 BarValue(
-                    symbol=str(row["symbol"]),
-                    bar_date=pd.Timestamp(row[timestamp_column]).date(),
-                    open=_decimal(row.get("open", close), "open"),
-                    high=_decimal(row.get("high", close), "high"),
-                    low=_decimal(row.get("low", close), "low"),
-                    close=_decimal(close, "close"),
-                    volume=(
-                        _decimal(row.get("volume"), "volume")
-                        if row.get("volume") is not None and not pd.isna(row.get("volume"))
-                        else None
-                    ),
-                    trade_count=(
-                        int(row["trade_count"])
-                        if row.get("trade_count") is not None
-                        and not pd.isna(row.get("trade_count"))
-                        else None
-                    ),
-                    vwap=(
-                        _decimal(row.get("vwap"), "vwap")
-                        if row.get("vwap") is not None and not pd.isna(row.get("vwap"))
-                        else None
-                    ),
+                    symbol=row.get("symbol"),
+                    bar_date=bar_date,
+                    open=row.get("open"),
+                    high=row.get("high"),
+                    low=row.get("low"),
+                    close=row.get("close"),
+                    volume=_provider_optional_value(row.get("volume")),
+                    trade_count=_provider_optional_value(row.get("trade_count")),
+                    vwap=_provider_optional_value(row.get("vwap")),
                 )
             )
         return tuple(result)
@@ -677,16 +752,26 @@ class HistoricalDataService:
         provider: HistoricalDataProvider,
         *,
         stale_after: timedelta = timedelta(hours=12),
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.repository = repository
         self.provider = provider
         self.stale_after = stale_after
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
 
     def get(self, request: HistoricalRequest, *, refresh: bool = True) -> HistoricalCoverageResult:
         cached = self.repository.coverage(request)
         if not refresh:
             return cached
-        now = datetime.now(timezone.utc)
+        now = self.clock()
+        cutoff = min(request.end, completed_session_cutoff(now))
+        completed_sessions = market_session_index(
+            request.start,
+            cutoff,
+            now=now,
+            completed_only=False,
+        )
+        effective_end = completed_sessions[-1].date() if not completed_sessions.empty else None
         stale_symbols = {
             symbol
             for symbol, fetched_at in cached.freshness.items()
@@ -695,16 +780,27 @@ class HistoricalDataService:
         symbols_by_range: dict[tuple[date, date], set[str]] = {}
         for symbol, missing_ranges in cached.missing_date_ranges.items():
             for missing_range in missing_ranges:
-                symbols_by_range.setdefault(missing_range, set()).add(symbol)
+                if effective_end is not None and missing_range[0] <= effective_end:
+                    symbols_by_range.setdefault(
+                        (missing_range[0], min(missing_range[1], effective_end)), set()
+                    ).add(symbol)
         for symbol in stale_symbols - set(cached.missing_date_ranges):
-            if cached.coverage_end is not None:
-                symbols_by_range.setdefault((cached.coverage_end, request.end), set()).add(symbol)
+            if (
+                cached.coverage_end is not None
+                and effective_end is not None
+                and cached.coverage_end <= effective_end
+            ):
+                symbols_by_range.setdefault((cached.coverage_end, effective_end), set()).add(symbol)
         for (range_start, range_end), symbols in sorted(symbols_by_range.items()):
+            fetch_start = max(range_start, request.start)
+            fetch_end = min(range_end, effective_end) if effective_end is not None else None
+            if fetch_end is None or fetch_start > fetch_end:
+                continue
             response = self.provider.fetch(
                 HistoricalRequest(
                     tuple(symbols),
-                    max(range_start, request.start),
-                    min(range_end, request.end),
+                    fetch_start,
+                    fetch_end,
                     request.adjustment,
                     request.timeframe,
                 )
@@ -767,27 +863,28 @@ class CsvHistoricalImporter:
                 symbol = normalize_symbol(str(row[columns["symbol"]]))
                 if not symbol or symbol in {"NAN", "NONE"}:
                     raise DatasetValidationError("symbol is required")
-                trade_value = row.get(columns.get("trade count"))
+                trade_value = _provider_optional_value(row.get(columns.get("trade count")))
                 bars.append(
                     BarValue(
                         symbol=symbol,
                         bar_date=parsed_date,
-                        open=_decimal(row[columns["open"]], "open"),
-                        high=_decimal(row[columns["high"]], "high"),
-                        low=_decimal(row[columns["low"]], "low"),
-                        close=_decimal(row[columns["close"]], "close"),
-                        volume=_optional_decimal(row.get(columns.get("volume")), "volume"),
-                        trade_count=(
-                            int(trade_value)
-                            if trade_value is not None and not pd.isna(trade_value)
-                            else None
-                        ),
-                        vwap=_optional_decimal(row.get(columns.get("vwap")), "vwap"),
+                        open=row[columns["open"]],
+                        high=row[columns["high"]],
+                        low=row[columns["low"]],
+                        close=row[columns["close"]],
+                        volume=_provider_optional_value(row.get(columns.get("volume"))),
+                        trade_count=trade_value,
+                        vwap=_provider_optional_value(row.get(columns.get("vwap"))),
                     )
                 )
             except (DatasetValidationError, ValueError, TypeError) as exc:
                 raise DatasetValidationError(f"Invalid CSV row {row_number}: {exc}") from exc
-        validated = self.repository.validator.validate(bars)
+        validation = self.repository.validator.validate(bars)
+        if validation.exclusions:
+            raise DatasetValidationError(
+                "CSV import rejected because one or more rows were invalid: "
+                + " ".join(validation.exclusions)
+            )
         return self.repository.persist(
             ProviderDataset(
                 provider="csv",
@@ -796,19 +893,29 @@ class CsvHistoricalImporter:
                 timeframe="1Day",
                 adjustment=parsed_adjustment,
                 retrieved_at=imported_at or datetime.now(timezone.utc),
-                bars=validated,
+                bars=validation.bars,
                 request_metadata={
                     "format": "stooq-like-daily-csv",
-                    "row_count": len(validated),
+                    "row_count": len(validation.bars),
                     "adjustment_supplied_by_importer": parsed_adjustment.value,
                 },
+                warnings=validation.warnings,
                 override_priority=override_priority,
                 imported_file_hash=file_hash,
             )
         )
 
 
-def _optional_decimal(value: Any, field_name: str) -> Decimal | None:
-    if value is None or (isinstance(value, float) and math.isnan(value)) or pd.isna(value):
+def _is_missing(value: object) -> bool:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return True
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _provider_optional_value(value: object) -> object | None:
+    if _is_missing(value):
         return None
-    return _decimal(value, field_name)
+    return value

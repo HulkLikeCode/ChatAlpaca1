@@ -30,8 +30,8 @@ def test_portfolio_closes_default_to_split_only_and_benchmarks_use_total_return(
 ) -> None:
     requests = []
 
-    def historical(symbols, start, end, *, adjustment):
-        requests.append(SimpleNamespace(symbols=symbols, adjustment=adjustment))
+    def historical(symbols, start, end, *, adjustment, refresh=True):
+        requests.append(SimpleNamespace(symbols=symbols, adjustment=adjustment, refresh=refresh))
         frame = pd.DataFrame({"ABC": [10.0]}, index=pd.to_datetime(["2026-01-02"]))
         return SimpleNamespace(data=frame)
 
@@ -42,12 +42,31 @@ def test_portfolio_closes_default_to_split_only_and_benchmarks_use_total_return(
 
     assert requests[0].adjustment.value == Adjustment.SPLIT.value
     assert requests[1].adjustment.value == Adjustment.ALL.value
+    assert all(request.refresh for request in requests)
+
+    market_data.get_daily_closes(
+        ["ABC"],
+        date(2026, 1, 1),
+        date(2026, 1, 3),
+        refresh=False,
+    )
+    market_data.get_benchmark_daily_closes(
+        ["ABC"],
+        date(2026, 1, 1),
+        date(2026, 1, 3),
+        refresh=False,
+    )
+
+    assert requests[2].adjustment.value == Adjustment.SPLIT.value
+    assert requests[3].adjustment.value == Adjustment.ALL.value
+    assert not requests[2].refresh
+    assert not requests[3].refresh
 
 
 def test_spaxx_uses_disclosed_fixed_nav_without_stock_bar_request(monkeypatch) -> None:
     requests = []
 
-    def historical(symbols, start, end, *, adjustment):
+    def historical(symbols, start, end, *, adjustment, refresh=True):
         requests.append(symbols)
         frame = pd.DataFrame({"AAPL": [200.0]}, index=pd.to_datetime(["2026-07-17"]))
         frame.attrs["warnings"] = ("Alpaca returned no split daily bars for SPAXX.",)
