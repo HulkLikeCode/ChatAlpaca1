@@ -2,21 +2,30 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
+import streamlit_app as dashboard
 from chat_alpaca.bootstrap import (
     _reset_bootstrap_state_for_tests,
     initialize_application,
 )
 from chat_alpaca.config import get_settings
 from chat_alpaca.db import get_engine, get_session_factory, session_scope
+from chat_alpaca.historical_data import (
+    BarValue,
+    PriceAdjustment,
+    ProviderDataset,
+    SqlHistoricalDataRepository,
+)
+from chat_alpaca.market_calendar import market_session_index
 from chat_alpaca.portfolio_service import TransactionDraft, record_transaction
 from chat_alpaca.presentation import date_preset_range, retirement_date_for_horizon
+from chat_alpaca.reports import HistoricalDataRequest
 from chat_alpaca.scenarios import ScenarioType
 from chat_alpaca.theme import THEME_CSS, VIOLET_COLOR, purple_header_table
 from streamlit_app import cached_historical_data, dollars
@@ -141,6 +150,67 @@ def viewer_app(page: str = "Overview") -> AppTest:
     app.session_state["access_role"] = "user"
     app.session_state["active_page"] = page
     return app.run()
+
+
+def test_warm_cache_survives_transient_provider_refresh_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = HistoricalDataRequest(
+        ("AAPL",),
+        date(2026, 7, 20),
+        date(2026, 7, 24),
+        "portfolio_accounting",
+    )
+    cached = pd.DataFrame(
+        {"AAPL": [200.0]},
+        index=pd.to_datetime(["2026-07-24"]),
+    )
+
+    def fail_refresh(_request: HistoricalDataRequest) -> pd.DataFrame:
+        raise TimeoutError("provider detail must not reach the user")
+
+    def cache_only(received: HistoricalDataRequest, *, refresh: bool = True) -> pd.DataFrame:
+        assert received == request
+        assert not refresh
+        return cached
+
+    monkeypatch.setattr(dashboard, "cached_historical_data", fail_refresh)
+    monkeypatch.setattr(dashboard, "acquire_historical_data", cache_only)
+
+    result, note = dashboard._historical_data_with_cache_fallback(request)
+
+    pd.testing.assert_frame_equal(result, cached)
+    assert note == "The provider refresh failed; cached confirmed market data is being shown."
+    assert "provider detail" not in note
+
+
+def test_cold_cache_and_provider_failure_remain_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request = HistoricalDataRequest(
+        ("SPY",),
+        date(2026, 7, 20),
+        date(2026, 7, 24),
+        "benchmark_total_return",
+    )
+
+    def fail_refresh(_request: HistoricalDataRequest) -> pd.DataFrame:
+        raise TimeoutError("provider detail must not reach the user")
+
+    def empty_cache(received: HistoricalDataRequest, *, refresh: bool = True) -> pd.DataFrame:
+        assert received == request
+        assert not refresh
+        return pd.DataFrame()
+
+    monkeypatch.setattr(dashboard, "cached_historical_data", fail_refresh)
+    monkeypatch.setattr(dashboard, "acquire_historical_data", empty_cache)
+
+    result, note = dashboard._historical_data_with_cache_fallback(request)
+
+    assert result.empty
+    assert note is not None
+    assert "no cached data is available" in note
+    assert "provider detail" not in note
 
 
 def test_unauthenticated_app_only_renders_login(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -811,3 +881,94 @@ def test_income_source_table_groups_by_month_portfolio_type_and_source() -> None
 
     assert not sources.empty
     assert not sources.duplicated(["Month", "Portfolio", "Income type", "Source"]).any()
+
+
+def test_confirmed_cache_survives_refresh_failure_across_data_views(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    start = date(2026, 5, 8)
+    end = date.today()
+    sessions = tuple(timestamp.date() for timestamp in market_session_index(start, end))
+    assert sessions
+
+    def bars(symbol: str, close: str) -> tuple[BarValue, ...]:
+        price = Decimal(close)
+        return tuple(
+            BarValue(
+                symbol=symbol,
+                bar_date=day,
+                open=price,
+                high=price + 1,
+                low=price - 1,
+                close=price,
+                volume=Decimal("1000"),
+                trade_count=100,
+                vwap=price,
+            )
+            for day in sessions
+        )
+
+    retrieved_at = datetime.now(timezone.utc) - timedelta(days=2)
+    with session_scope() as session:
+        repository = SqlHistoricalDataRepository(session)
+        repository.persist(
+            ProviderDataset(
+                provider="test",
+                source="closed_market_fixture",
+                feed="iex",
+                timeframe="1Day",
+                adjustment=PriceAdjustment.SPLIT,
+                retrieved_at=retrieved_at,
+                bars=(*bars("AAPL", "150"), *bars("MSFT", "250")),
+            )
+        )
+        repository.persist(
+            ProviderDataset(
+                provider="test",
+                source="closed_market_fixture",
+                feed="iex",
+                timeframe="1Day",
+                adjustment=PriceAdjustment.TOTAL_RETURN,
+                retrieved_at=retrieved_at,
+                bars=bars("SPY", "400"),
+            )
+        )
+
+    def fail_provider():
+        raise TimeoutError("simulated closed-market refresh failure")
+
+    monkeypatch.setattr("chat_alpaca.market_data._client", fail_provider)
+
+    overview = viewer_app("Overview")
+    summary = next(
+        item.value
+        for item in overview.dataframe
+        if "Confirmed price" in item.value.columns and "Portfolios" in item.value.columns
+    )
+    strip = next(
+        item.value
+        for item in overview.markdown
+        if isinstance(item.value, str) and item.value.startswith('<div class="master-value-strip"')
+    )
+
+    assert not overview.exception
+    assert set(summary["Confirmed price"]) == {150.0, 250.0}
+    assert set(summary["Confirmed value"]) == {600.0, 1250.0}
+    assert "$4,900" in strip
+    assert "$1,900" in strip
+    assert "$3,000" in strip
+    assert not any("cost basis is shown" in item.value for item in overview.info)
+    assert any("cached confirmed market data" in item.value for item in overview.caption)
+
+    compare = viewer_app("Compare")
+    assert not compare.exception
+    assert compare.get("plotly_chart")
+    assert not any("No market data was returned" in item.value for item in compare.info)
+    assert any("cached confirmed market data" in item.value for item in compare.caption)
+
+    forecast = viewer_app("Forecast")
+    assert not forecast.exception
+    assert any(
+        "Starting value for selected portfolios: $4,868." in item.value for item in forecast.caption
+    )
+    assert not any("cost basis" in item.value.lower() for item in forecast.warning)

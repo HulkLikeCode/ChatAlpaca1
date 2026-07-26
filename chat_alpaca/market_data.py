@@ -52,6 +52,7 @@ def get_daily_closes(
     end: date | None = None,
     *,
     adjustment: Adjustment = Adjustment.SPLIT,
+    refresh: bool = True,
 ) -> pd.DataFrame:
     """Return daily closes with accounting-safe adjustment semantics.
 
@@ -71,11 +72,13 @@ def get_daily_closes(
         Adjustment.ALL: PriceAdjustment.TOTAL_RETURN,
     }[adjustment]
     if market_symbols:
+        refresh_options = {} if refresh else {"refresh": False}
         result = get_historical_daily_bars(
             list(market_symbols),
             start,
             requested_end,
             adjustment=adjustment_policy,
+            **refresh_options,
         )
         closes = result.data
     else:
@@ -98,12 +101,24 @@ def get_historical_daily_bars(
     upgrade_database()
     with session_scope() as session:
         repository = SqlHistoricalDataRepository(session)
+        if not refresh:
+            return repository.coverage(request)
         provider = AlpacaHistoricalProvider(client=_client(), settings=get_settings())
-        return HistoricalDataService(repository, provider).get(request, refresh=refresh)
+        return HistoricalDataService(repository, provider).get(request)
 
 
 def get_benchmark_daily_closes(
-    symbols: list[str], start: date, end: date | None = None
+    symbols: list[str],
+    start: date,
+    end: date | None = None,
+    *,
+    refresh: bool = True,
 ) -> pd.DataFrame:
     """Return dividend-adjusted benchmark closes for total-return comparisons only."""
-    return get_daily_closes(symbols, start, end, adjustment=Adjustment.ALL)
+    return get_daily_closes(
+        symbols,
+        start,
+        end,
+        adjustment=Adjustment.ALL,
+        refresh=refresh,
+    )

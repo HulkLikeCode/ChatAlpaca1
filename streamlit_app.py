@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from html import escape
@@ -40,6 +41,7 @@ from chat_alpaca.forecasting import (
     projection_calendar_dates,
     run_forecast,
 )
+from chat_alpaca.historical_data import HistoricalDataError
 from chat_alpaca.hypothetical import (
     HypotheticalActionType,
     HypotheticalAssumptions,
@@ -51,6 +53,7 @@ from chat_alpaca.hypothetical import (
     save_hypothetical_scenario,
 )
 from chat_alpaca.market_calendar import format_eastern_timestamp
+from chat_alpaca.market_data import MarketDataUnavailable
 from chat_alpaca.models import OrderAllocation, Portfolio, PortfolioTransaction
 from chat_alpaca.portfolio_configuration import (
     ACCOUNT_TYPE_LABELS,
@@ -148,6 +151,8 @@ from chat_alpaca.trading import (
     sync_allocations,
 )
 
+LOGGER = logging.getLogger(__name__)
+
 BENCHMARKS = {
     "SPY": "S&P 500 large-cap U.S. equity benchmark ETF",
     "QQQ": "Nasdaq-100 large growth and technology-heavy benchmark ETF",
@@ -189,6 +194,50 @@ st.markdown(THEME_CSS, unsafe_allow_html=True)
 @st.cache_data(ttl=900, show_spinner=False)
 def cached_historical_data(request: HistoricalDataRequest) -> pd.DataFrame:
     return acquire_historical_data(request)
+
+
+def _historical_data_with_cache_fallback(
+    request: HistoricalDataRequest,
+) -> tuple[pd.DataFrame, str | None]:
+    """Refresh historical data, retaining confirmed cached rows on transient failure."""
+    try:
+        return cached_historical_data(request), None
+    except (HistoricalDataError, MarketDataUnavailable) as exc:
+        LOGGER.warning(
+            "Historical market-data acquisition is not configured for %s (exception_type=%s).",
+            request.price_policy,
+            type(exc).__name__,
+        )
+        return (
+            pd.DataFrame(),
+            "Confirmed market data is unavailable because Alpaca credentials are not configured.",
+        )
+    except Exception as exc:
+        LOGGER.warning(
+            "Historical market-data refresh failed for %s; attempting cache-only coverage "
+            "(exception_type=%s).",
+            request.price_policy,
+            type(exc).__name__,
+        )
+    try:
+        cached = acquire_historical_data(request, refresh=False)
+    except Exception as exc:
+        LOGGER.warning(
+            "Cache-only historical market-data read failed for %s (exception_type=%s).",
+            request.price_policy,
+            type(exc).__name__,
+        )
+        cached = pd.DataFrame()
+    if not cached.empty:
+        return (
+            cached,
+            "The provider refresh failed; cached confirmed market data is being shown.",
+        )
+    return (
+        pd.DataFrame(),
+        "Confirmed market data is temporarily unavailable because the refresh failed "
+        "and no cached data is available.",
+    )
 
 
 @st.cache_data(show_spinner=False)
@@ -382,10 +431,7 @@ def get_prices(
     request = portfolio_acquisition_request(portfolios, confirmed_start, date.today())
     if not request.symbols:
         return pd.DataFrame(), None
-    try:
-        return cached_historical_data(request), None
-    except Exception as exc:
-        return pd.DataFrame(), str(exc)
+    return _historical_data_with_cache_fallback(request)
 
 
 def render_master_valuation_summary(
@@ -428,10 +474,7 @@ def get_alpha_beta_benchmark(
         report_end,
         "benchmark_total_return",
     )
-    try:
-        return cached_historical_data(request), None
-    except Exception as exc:
-        return pd.DataFrame(), str(exc)
+    return _historical_data_with_cache_fallback(request)
 
 
 def authenticate_access() -> str | None:
@@ -760,7 +803,7 @@ def render_performance_summary(
             + "</div>",
             unsafe_allow_html=True,
         )
-        if data_note:
+        if data_note and closes.empty:
             st.info(f"Live market values are unavailable, so cost basis is shown. {data_note}")
         for warning in report.warnings:
             _render_warning(warning, subdued=closes.empty)
@@ -1171,16 +1214,16 @@ def render_compare(
         acquisition = comparison_acquisition_plan(
             portfolios, custom_start, custom_end, benchmark_symbols
         )
-        try:
-            closes = portfolio_closes
-            comparison_benchmark_closes = (
-                benchmark_closes
-                if set(benchmark_symbols).issubset(benchmark_closes.columns)
-                else cached_historical_data(acquisition.benchmark)
+        closes = portfolio_closes
+        benchmark_note = None
+        if set(benchmark_symbols).issubset(benchmark_closes.columns):
+            comparison_benchmark_closes = benchmark_closes
+        else:
+            comparison_benchmark_closes, benchmark_note = _historical_data_with_cache_fallback(
+                acquisition.benchmark
             )
-        except Exception as exc:
-            st.info(f"Comparison data is unavailable. Configure rotated Alpaca credentials. {exc}")
-            return
+        if benchmark_note:
+            st.info(benchmark_note)
         if closes.empty:
             st.info("No market data was returned for this comparison.")
             return
@@ -3498,6 +3541,15 @@ def main() -> None:
         portfolio for portfolio in all_portfolios if portfolio_has_data(portfolio)
     ]
     selected_portfolios, master_start, master_end = render_master_controls(reporting_portfolios)
+    closes, data_note = get_prices(selected_portfolios, master_start, master_end)
+    calculation_context = build_portfolio_calculation_context(
+        selected_portfolios,
+        closes,
+        include_reconstruction=False,
+    )
+    render_master_valuation_summary(selected_portfolios, closes, calculation_context)
+    if data_note:
+        st.caption(data_note)
     if flash := st.session_state.pop("flash", None):
         st.info(flash)
     labels = [
@@ -3512,13 +3564,6 @@ def main() -> None:
     ]
     if st.session_state.get("active_page") not in {None, *labels}:
         st.session_state.active_page = labels[0]
-    closes, data_note = get_prices(selected_portfolios, master_start, master_end)
-    calculation_context = build_portfolio_calculation_context(
-        selected_portfolios,
-        closes,
-        include_reconstruction=False,
-    )
-    render_master_valuation_summary(selected_portfolios, closes, calculation_context)
     tabs = st.tabs(labels, key="active_page", on_change="rerun")
     benchmark_closes = pd.DataFrame()
     benchmark_note = None
@@ -3575,7 +3620,14 @@ def main() -> None:
         with tabs[7]:
             render_architecture()
     if benchmark_note:
-        st.caption(f"SPY Alpha/Beta data is unavailable: {benchmark_note}")
+        st.caption(
+            (
+                "SPY Alpha/Beta refresh note: "
+                if not benchmark_closes.empty
+                else "SPY Alpha/Beta data is unavailable: "
+            )
+            + benchmark_note
+        )
 
 
 if __name__ == "__main__":
