@@ -704,6 +704,36 @@ def test_master_filters_apply_portfolios_and_dates_together() -> None:
     assert portfolio_grid.count('<div class="portfolio-card">') == 1
 
 
+def test_master_controls_and_valuation_render_inside_one_keyed_shell() -> None:
+    app = viewer_app()
+
+    def descendants(element):
+        for child in getattr(element, "children", {}).values():
+            yield child
+            yield from descendants(child)
+
+    shell = next(
+        element
+        for element in descendants(app._tree[0])
+        if getattr(getattr(element, "proto", None), "id", "").endswith("-master_shell")
+    )
+    shell_descendants = list(descendants(shell))
+
+    assert not app.exception
+    assert any(
+        getattr(getattr(element, "proto", None), "id", "").endswith("-master_controls")
+        for element in shell_descendants
+    )
+    assert any(
+        isinstance(getattr(element, "value", None), str)
+        and element.value.startswith('<div class="master-value-strip"')
+        for element in shell_descendants
+    )
+    assert ".st-key-master_shell {" in THEME_CSS
+    assert "@media (max-width: 640px)" in THEME_CSS
+    assert "margin: -.05rem" not in THEME_CSS
+
+
 def test_master_date_preset_applies_immediately_and_updates_custom_inputs() -> None:
     app = viewer_app()
 

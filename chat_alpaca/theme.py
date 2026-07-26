@@ -68,27 +68,26 @@ h1, h2, h3 {letter-spacing: -0.035em; color: var(--ink);}
 }
 [class*="st-key-compact_transaction_"] [data-testid="stForm"]
   [data-testid="stVerticalBlock"] {gap: .35rem;}
-.st-key-master_controls {
+.st-key-master_shell {
   position: sticky;
   top: 3.75rem;
   z-index: 999;
   margin: 0 0 .2rem;
-  padding: .35rem .75rem .15rem;
+  padding: .35rem .75rem .2rem;
   border: 1px solid var(--line);
   border-radius: 14px;
   background: rgba(7, 10, 19, .94);
   box-shadow: 0 12px 34px rgba(0, 0, 0, .34);
   backdrop-filter: blur(16px);
 }
+.st-key-master_shell > [data-testid="stVerticalBlock"] {gap: .2rem;}
+.st-key-master_controls {padding: 0;}
 .st-key-master_controls [data-testid="stForm"] {border: 0; padding: 0;}
 .master-value-strip {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: -.05rem .75rem .2rem;
-  border: 1px solid var(--line);
-  border-top: 0;
-  border-radius: 0 0 12px 12px;
-  background: rgba(7, 10, 19, .94);
+  margin: 0;
+  border-top: 1px solid var(--line);
 }
 .master-value-cell {
   display: flex;
@@ -105,7 +104,22 @@ h1, h2, h3 {letter-spacing: -0.035em; color: var(--ink);}
   font-weight: 800;
   letter-spacing: .04em;
 }
-.master-value-cell strong {color: var(--ink); font-size: .86rem; white-space: nowrap;}
+.master-value-cell strong {
+  color: var(--ink);
+  font-size: clamp(.72rem, 1.2vw, .86rem);
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+@media (max-width: 640px) {
+  .st-key-master_shell {padding: .35rem .55rem .25rem;}
+  .master-value-strip {grid-template-columns: minmax(0, 1fr);}
+  .master-value-cell {justify-content: space-between; padding: .3rem .35rem;}
+  .master-value-cell + .master-value-cell {
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+  .master-value-cell strong {font-size: .86rem;}
+}
 [class*="st-key-master_date_preset_"] button {
   min-height: 1.85rem;
   padding: .15rem .45rem;

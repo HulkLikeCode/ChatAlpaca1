@@ -3540,16 +3540,17 @@ def main() -> None:
     reporting_portfolios = [
         portfolio for portfolio in all_portfolios if portfolio_has_data(portfolio)
     ]
-    selected_portfolios, master_start, master_end = render_master_controls(reporting_portfolios)
-    closes, data_note = get_prices(selected_portfolios, master_start, master_end)
-    calculation_context = build_portfolio_calculation_context(
-        selected_portfolios,
-        closes,
-        include_reconstruction=False,
-    )
-    render_master_valuation_summary(selected_portfolios, closes, calculation_context)
-    if data_note:
-        st.caption(data_note)
+    with st.container(key="master_shell"):
+        selected_portfolios, master_start, master_end = render_master_controls(reporting_portfolios)
+        closes, data_note = get_prices(selected_portfolios, master_start, master_end)
+        calculation_context = build_portfolio_calculation_context(
+            selected_portfolios,
+            closes,
+            include_reconstruction=False,
+        )
+        render_master_valuation_summary(selected_portfolios, closes, calculation_context)
+        if data_note:
+            st.caption(data_note)
     if flash := st.session_state.pop("flash", None):
         st.info(flash)
     labels = [
