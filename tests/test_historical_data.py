@@ -269,6 +269,94 @@ def test_provider_persists_valid_sibling_when_an_essential_bar_is_invalid(sessio
     assert any("BAD 2026-01-05: OHLC" in warning for warning in warnings)
 
 
+def test_stored_optional_warnings_are_compacted_without_changing_audit_detail(session) -> None:
+    days = tuple(date(2022, 7, day) for day in range(18, 23))
+    bars = tuple(BarValue(**{**_bar("CRML", day).__dict__, "vwap": Decimal("0")}) for day in days)
+    repository = SqlHistoricalDataRepository(session)
+
+    persisted = repository.persist(_dataset(bars))
+    result = repository.coverage(HistoricalRequest(("CRML",), days[0], days[-1]))
+    dataset = session.get(MarketDataset, persisted.dataset_id)
+
+    assert result.usable
+    assert dataset is not None
+    stored = json.loads(dataset.validation_warnings)
+    assert len(stored) == 5
+    assert all("vwap was invalid and normalized to None" in warning for warning in stored)
+    assert result.warnings == (
+        "Historical data note: CRML VWAP was unavailable for 5 sessions "
+        "from 7/18/22 through 7/22/22; confirmed OHLC values remain usable.",
+    )
+    assert not any("normalized to None" in warning for warning in result.warnings)
+
+
+def test_optional_warning_compaction_groups_each_symbol_and_field(session) -> None:
+    first_day = date(2022, 7, 18)
+    second_day = date(2022, 7, 19)
+    crml = BarValue(
+        **{
+            **_bar("CRML", first_day).__dict__,
+            "volume": Decimal("-1"),
+        }
+    )
+    xyz_first = BarValue(
+        **{
+            **_bar("XYZ", first_day).__dict__,
+            "trade_count": -1,
+        }
+    )
+    xyz_second = BarValue(
+        **{
+            **_bar("XYZ", second_day).__dict__,
+            "trade_count": -1,
+        }
+    )
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(_dataset((crml, _bar("CRML", second_day), xyz_first, xyz_second)))
+
+    result = repository.coverage(HistoricalRequest(("CRML", "XYZ"), first_day, second_day))
+
+    assert result.usable
+    assert result.warnings == (
+        "Historical data note: CRML volume was unavailable for 1 session on 7/18/22; "
+        "confirmed OHLC values remain usable.",
+        "Historical data note: XYZ trade count was unavailable for 2 sessions "
+        "from 7/18/22 through 7/19/22; confirmed OHLC values remain usable.",
+    )
+
+
+def test_duplicate_optional_warning_is_shown_once_per_report(session) -> None:
+    day = date(2022, 7, 18)
+    detail = f"CRML {day}: vwap was invalid and normalized to None."
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(_dataset((_bar("CRML", day),), warnings=(detail, detail)))
+
+    result = repository.coverage(HistoricalRequest(("CRML",), day, day))
+
+    assert result.warnings == (
+        "Historical data note: CRML VWAP was unavailable for 1 session on 7/18/22; "
+        "confirmed OHLC values remain usable.",
+    )
+
+
+def test_essential_exclusions_remain_actionable_after_warning_compaction(session) -> None:
+    day = date(2022, 7, 18)
+    invalid = BarValue(
+        **{
+            **_bar("BAD", day).__dict__,
+            "high": Decimal("8"),
+        }
+    )
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(_dataset((_bar("GOOD", day), invalid)))
+
+    result = repository.coverage(HistoricalRequest(("BAD", "GOOD"), day, day))
+
+    assert any("BAD 2022-07-18: OHLC values" in warning for warning in result.warnings)
+    assert any("Missing daily observations for BAD" in warning for warning in result.warnings)
+    assert not any(warning.startswith("Historical data note: BAD") for warning in result.warnings)
+
+
 def test_duplicate_provider_bar_is_excluded_without_losing_unique_siblings() -> None:
     day = date(2026, 1, 5)
     result = DailyBarValidator().validate(

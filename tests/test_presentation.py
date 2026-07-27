@@ -13,6 +13,7 @@ from chat_alpaca.presentation import (
     matching_date_preset,
     monte_carlo_hover_text,
     nearest_hundred,
+    reconciled_rounded_valuation,
     retirement_date_for_horizon,
     sorted_hover_text,
 )
@@ -86,6 +87,57 @@ def test_sorted_hover_text_orders_each_date_and_omits_missing_values() -> None:
 )
 def test_nearest_hundred_uses_half_up_display_rounding(value: float, expected: float) -> None:
     assert nearest_hundred(value) == expected
+
+
+def test_reconciled_rounding_leaves_exact_hundred_values_unchanged() -> None:
+    result = reconciled_rounded_valuation(187_700, 127_900, 59_800)
+
+    assert (result.total, result.holdings, result.cash) == (
+        187_700,
+        127_900,
+        59_800,
+    )
+
+
+def test_reconciled_rounding_repairs_screenshot_equivalent_residual() -> None:
+    result = reconciled_rounded_valuation(187_600, 127_850, 59_750)
+
+    assert (result.total, result.holdings, result.cash) == (
+        187_600,
+        127_800,
+        59_800,
+    )
+    assert result.total == result.holdings + result.cash
+
+
+def test_reconciled_rounding_allocates_positive_and_negative_residuals() -> None:
+    positive = reconciled_rounded_valuation(60, 40, 20)
+    negative = reconciled_rounded_valuation(140, 80, 60)
+
+    assert (positive.total, positive.holdings, positive.cash) == (100, 100, 0)
+    assert positive.total == positive.holdings + positive.cash
+    assert (negative.total, negative.holdings, negative.cash) == (100, 100, 0)
+    assert negative.total == negative.holdings + negative.cash
+
+
+def test_reconciled_rounding_uses_half_up_and_holdings_tie_break() -> None:
+    result = reconciled_rounded_valuation(100, 50, 50)
+
+    assert (result.total, result.holdings, result.cash) == (100, 0, 100)
+    assert result.total == result.holdings + result.cash
+
+
+def test_reconciled_rounding_preserves_unavailable_components() -> None:
+    result = reconciled_rounded_valuation(None, None, 59_750)
+
+    assert result.total is None
+    assert result.holdings is None
+    assert result.cash == 59_800
+
+
+def test_reconciled_rounding_refuses_to_hide_exact_contract_regression() -> None:
+    with pytest.raises(ValueError, match="Exact TPV must equal"):
+        reconciled_rounded_valuation(187_600, 127_900, 59_800)
 
 
 def test_retirement_date_horizon_is_bounded_and_leap_safe() -> None:
