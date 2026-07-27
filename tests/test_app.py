@@ -24,6 +24,7 @@ from chat_alpaca.historical_data import (
     SqlHistoricalDataRepository,
 )
 from chat_alpaca.market_calendar import market_session_index
+from chat_alpaca.models import HoldingLot, Portfolio
 from chat_alpaca.portfolio_service import TransactionDraft, record_transaction
 from chat_alpaca.presentation import date_preset_range, retirement_date_for_horizon
 from chat_alpaca.reports import HistoricalDataRequest
@@ -151,6 +152,15 @@ def viewer_app(page: str = "Overview") -> AppTest:
     app.session_state["access_role"] = "user"
     app.session_state["active_page"] = page
     return app.run()
+
+
+def performance_table_html(app: AppTest) -> str:
+    return next(
+        item.value
+        for item in app.markdown
+        if isinstance(item.value, str)
+        and item.value.startswith('<div class="portfolio-performance-scroll"')
+    )
 
 
 def test_warm_cache_survives_transient_provider_refresh_failure(
@@ -296,36 +306,11 @@ def test_read_only_app_renders_overview_and_lazy_navigation() -> None:
     assert app.date_input[0].value == date(2026, 5, 15)
     assert "Exact holdings" in [item.label for item in app.expander]
     assert "By portfolio / lot" in app.radio[0].options
-    gain_loss = next(
-        item.value
-        for item in app.dataframe
-        if list(item.value.columns)
-        == [
-            "Portfolio",
-            "TPV",
-            "Holdings",
-            "Cash",
-            "All-time gain/loss",
-            "Daily gain/loss",
-            "Custom gain/loss",
-            "Alpha",
-            "Beta",
-            "Observations",
-        ]
-    )
-    assert gain_loss["Cash"].sum() > 0
-    assert list(gain_loss.columns) == [
-        "Portfolio",
-        "TPV",
-        "Holdings",
-        "Cash",
-        "All-time gain/loss",
-        "Daily gain/loss",
-        "Custom gain/loss",
-        "Alpha",
-        "Beta",
-        "Observations",
-    ]
+    gain_loss = performance_table_html(app)
+    assert "<table" in gain_loss
+    assert '<th scope="col" class="text-cell">Portfolio</th>' in gain_loss
+    assert '<th scope="col" class="numeric-cell">Cash</th>' in gain_loss
+    assert "$" in gain_loss
     assert "Cash positions" not in [item.label for item in app.expander]
     assert not any("latest market value" in item.value for item in app.markdown)
 
@@ -409,10 +394,10 @@ def test_gain_loss_table_reconciles_display_and_scopes_numeric_alignment(
     captured: dict[str, object] = {}
 
     def capture(data, **kwargs) -> None:
-        captured["data"] = data
+        captured["html"] = data
         captured.update(kwargs)
 
-    monkeypatch.setattr(dashboard.st, "dataframe", capture)
+    monkeypatch.setattr(dashboard.st, "markdown", capture)
 
     dashboard._render_portfolio_performance_table(
         SimpleNamespace(rows=(source_row,)),
@@ -422,33 +407,124 @@ def test_gain_loss_table_reconciles_display_and_scopes_numeric_alignment(
         key_prefix="test",
     )
 
-    styled = captured["data"]
-    displayed = styled.data.iloc[0]
-    assert displayed["TPV"] == 187_600
-    assert displayed["Holdings"] == 127_800
-    assert displayed["Cash"] == 59_800
-    assert displayed["TPV"] == displayed["Holdings"] + displayed["Cash"]
+    html = captured["html"]
+    assert "$187,600" in html
+    assert "$127,800" in html
+    assert "$59,800" in html
     assert source_row.total_portfolio_value == 187_600
     assert source_row.holdings_market_value == 127_850
     assert source_row.cash == 59_750
 
-    config = captured["column_config"]
-    numeric_columns = {
-        "TPV",
-        "Holdings",
-        "Cash",
-        "All-time gain/loss",
-        "Daily gain/loss",
-        "Custom gain/loss",
-        "Alpha",
-        "Beta",
-        "Observations",
-    }
-    assert config["Portfolio"]["alignment"] == "left"
-    assert all(config[column]["alignment"] == "right" for column in numeric_columns)
-    assert set(config) == {"Portfolio", *numeric_columns}
-    assert captured["key"] == "test_portfolio_gain_loss"
-    assert {"selector": "th", "props": [("color", VIOLET_COLOR)]} in styled.table_styles
+    assert '<th scope="col" class="text-cell">Portfolio</th>' in html
+    assert html.count('<th scope="col" class="numeric-cell">') == 9
+    assert html.count('class="numeric-cell"') >= 18
+    assert 'role="region"' in html
+    assert 'tabindex="0"' in html
+    assert captured["unsafe_allow_html"] is True
+
+
+def test_gain_loss_table_escapes_dynamic_text_and_preserves_stale_styling() -> None:
+    row = SimpleNamespace(
+        portfolio="<script>alert('x')</script>",
+        total_portfolio_value=300.0,
+        holdings_market_value=200.0,
+        cash=100.0,
+        all_time=10.0,
+        daily=5.0,
+        custom=2.0,
+        alpha=None,
+        beta=None,
+        alpha_beta_observations=0,
+    )
+
+    html = dashboard._portfolio_performance_table_html(
+        SimpleNamespace(rows=(row,)),
+        regular_market_hours=True,
+        pulse=object(),
+        fresh_portfolios=set(),
+    )
+
+    assert "<script>" not in html
+    assert "&lt;script&gt;" in html
+    assert 'class="numeric-cell stale-value"' in html
+    assert ".portfolio-performance-table .numeric-cell {text-align: right;}" in THEME_CSS
+    assert "overflow-x: auto" in THEME_CSS
+
+
+def test_master_strip_uses_reconciled_display_rounding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    portfolio = Portfolio(id=999, name="Rounded", cash=Decimal("59750"))
+    portfolio.holdings = [
+        HoldingLot(
+            symbol="ABC",
+            shares=Decimal("1"),
+            acquired_on=date(2026, 1, 1),
+            cost_basis=Decimal("100"),
+        )
+    ]
+    closes = pd.DataFrame(
+        {"ABC": [127_850.0]},
+        index=pd.to_datetime(["2026-01-02"]),
+    )
+    context = dashboard.build_portfolio_calculation_context(
+        [portfolio],
+        closes,
+        include_reconstruction=False,
+    )
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        dashboard.st,
+        "markdown",
+        lambda value, **kwargs: captured.update(html=value, **kwargs),
+    )
+
+    dashboard.render_master_valuation_summary([portfolio], closes, context)
+
+    html = str(captured["html"])
+    assert "$187,600" in html
+    assert "$127,800" in html
+    assert "$59,800" in html
+
+
+@pytest.mark.parametrize("page", ["Manage", "Trade", "Architecture"])
+def test_non_analytics_pages_do_not_require_deep_history(page: str) -> None:
+    assert not dashboard.page_requires_deep_history(page)
+
+
+@pytest.mark.parametrize(
+    "page",
+    ["Overview", "Monitor", "Compare", "Forecast", "Hypothetical"],
+)
+def test_analytics_pages_require_lazy_deep_history(page: str) -> None:
+    assert dashboard.page_requires_deep_history(page)
+
+
+def test_master_valuation_path_uses_lightweight_held_symbol_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    portfolio = Portfolio(id=999, name="Current", cash=Decimal("0"))
+    portfolio.holdings = [
+        HoldingLot(
+            symbol="AAPL",
+            shares=Decimal("1"),
+            acquired_on=date(2018, 1, 1),
+            cost_basis=Decimal("10"),
+        )
+    ]
+    captured: dict[str, HistoricalDataRequest] = {}
+
+    def acquire(request: HistoricalDataRequest):
+        captured["request"] = request
+        return pd.DataFrame(), None
+
+    monkeypatch.setattr(dashboard, "_historical_data_with_cache_fallback", acquire)
+
+    dashboard.get_prices([portfolio], date(2018, 1, 1), date.today())
+
+    request = captured["request"]
+    assert request.symbols == ("AAPL",)
+    assert request.start == date.today() - timedelta(days=14)
 
 
 def test_comparison_defaults_to_spy_benchmark() -> None:
@@ -831,32 +907,9 @@ def test_master_date_preset_applies_immediately_and_updates_custom_inputs() -> N
 def test_gain_loss_tables_use_alpha_label_shared_footnote_and_no_summary_tiles() -> None:
     for page in ("Overview", "Compare"):
         app = viewer_app(page)
-        table = next(
-            item.value
-            for item in app.dataframe
-            if list(item.value.columns[:5])
-            == [
-                "Portfolio",
-                "TPV",
-                "Holdings",
-                "Cash",
-                "All-time gain/loss",
-            ]
-        )
-        assert list(table.columns) == [
-            "Portfolio",
-            "TPV",
-            "Holdings",
-            "Cash",
-            "All-time gain/loss",
-            "Daily gain/loss",
-            "Custom gain/loss",
-            "Alpha",
-            "Beta",
-            "Observations",
-        ]
-        assert "Alpha" in table
-        assert not any("Annualized market-model" in column for column in table)
+        table = performance_table_html(app)
+        assert ">Alpha</th>" in table
+        assert "Annualized market-model" not in table
         assert any(
             item.value == "Alpha = Annualized market model-intercept, RF assumed 0%"
             for item in app.caption
@@ -885,8 +938,8 @@ def test_compare_value_table_precedes_its_notes_and_warnings() -> None:
     table_index = next(
         index
         for index, item in enumerate(items)
-        if item.__class__.__name__ == "Dataframe"
-        and list(item.value.columns[:4]) == ["Portfolio", "TPV", "Holdings", "Cash"]
+        if item.__class__.__name__ == "Markdown"
+        and "portfolio-performance-scroll" in item.value
     )
     explanatory_indices = [
         index
@@ -1061,11 +1114,7 @@ def test_confirmed_cache_survives_refresh_failure_across_data_views(
         for item in overview.markdown
         if isinstance(item.value, str) and item.value.startswith('<div class="master-value-strip"')
     )
-    overview_gain_loss = next(
-        item.value
-        for item in overview.dataframe
-        if list(item.value.columns[:4]) == ["Portfolio", "TPV", "Holdings", "Cash"]
-    )
+    overview_gain_loss = performance_table_html(overview)
 
     assert not overview.exception
     assert set(summary["Confirmed price"]) == {150.0, 250.0}
@@ -1073,21 +1122,16 @@ def test_confirmed_cache_survives_refresh_failure_across_data_views(
     assert "$4,900" in strip
     assert "$1,900" in strip
     assert "$3,000" in strip
-    assert (
-        overview_gain_loss["TPV"] == overview_gain_loss["Holdings"] + overview_gain_loss["Cash"]
-    ).all()
+    assert "$1,600" in overview_gain_loss
+    assert "$1,300" in overview_gain_loss
     assert not any("cost basis is shown" in item.value for item in overview.info)
     assert any("cached confirmed market data" in item.value for item in overview.caption)
 
     compare = viewer_app("Compare")
-    compare_gain_loss = next(
-        item.value
-        for item in compare.dataframe
-        if list(item.value.columns[:4]) == ["Portfolio", "TPV", "Holdings", "Cash"]
-    )
+    compare_gain_loss = performance_table_html(compare)
     assert not compare.exception
     assert compare.get("plotly_chart")
-    pd.testing.assert_frame_equal(compare_gain_loss, overview_gain_loss)
+    assert compare_gain_loss == overview_gain_loss
     assert not any("No market data was returned" in item.value for item in compare.info)
     assert any("cached confirmed market data" in item.value for item in compare.caption)
 

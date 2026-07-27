@@ -49,3 +49,23 @@ def test_session_is_available_after_daily_bar_delay() -> None:
     )
 
     assert list(sessions.date) == [date(2026, 7, 20)]
+
+
+def test_ad_hoc_market_closures_are_excluded_with_surrounding_sessions_present() -> None:
+    bush_mourning = set(
+        market_session_index(
+            date(2018, 12, 4),
+            date(2018, 12, 6),
+            completed_only=False,
+        ).date
+    )
+    carter_mourning = set(
+        market_session_index(
+            date(2025, 1, 8),
+            date(2025, 1, 10),
+            completed_only=False,
+        ).date
+    )
+
+    assert bush_mourning == {date(2018, 12, 4), date(2018, 12, 6)}
+    assert carter_mourning == {date(2025, 1, 8), date(2025, 1, 10)}

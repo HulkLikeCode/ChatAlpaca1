@@ -15,6 +15,7 @@ from chat_alpaca.historical_data import (
     HistoricalCoverageResult,
     HistoricalDataService,
     HistoricalRequest,
+    NegativeGapCache,
     PriceAdjustment,
     SqlHistoricalDataRepository,
 )
@@ -24,6 +25,9 @@ from chat_alpaca.portfolio_service import normalize_symbol
 
 class MarketDataUnavailable(RuntimeError):
     pass
+
+
+_NEGATIVE_GAP_CACHE = NegativeGapCache()
 
 
 @lru_cache(maxsize=1)
@@ -53,6 +57,7 @@ def get_daily_closes(
     *,
     adjustment: Adjustment = Adjustment.SPLIT,
     refresh: bool = True,
+    symbol_starts: dict[str, date] | None = None,
 ) -> pd.DataFrame:
     """Return daily closes with accounting-safe adjustment semantics.
 
@@ -73,6 +78,8 @@ def get_daily_closes(
     }[adjustment]
     if market_symbols:
         refresh_options = {} if refresh else {"refresh": False}
+        if symbol_starts is not None:
+            refresh_options["symbol_starts"] = symbol_starts
         result = get_historical_daily_bars(
             list(market_symbols),
             start,
@@ -94,17 +101,37 @@ def get_historical_daily_bars(
     *,
     adjustment: PriceAdjustment = PriceAdjustment.SPLIT,
     refresh: bool = True,
+    symbol_starts: dict[str, date] | None = None,
+    repair_missing: bool = False,
 ) -> HistoricalCoverageResult:
     """Return durable closes plus typed provenance and coverage diagnostics."""
     requested_end = end or datetime.now(timezone.utc).date()
-    request = HistoricalRequest(tuple(symbols), start, requested_end, adjustment)
+    requested_symbols = {normalize_symbol(item) for item in symbols}
+    supplied_starts = {
+        normalize_symbol(symbol): required_start
+        for symbol, required_start in (symbol_starts or {}).items()
+    }
+    normalized_starts = {
+        symbol: supplied_starts.get(symbol, start) for symbol in requested_symbols
+    }
+    request = HistoricalRequest(
+        tuple(symbols),
+        start,
+        requested_end,
+        adjustment,
+        required_starts=tuple(sorted(normalized_starts.items())),
+    )
     upgrade_database()
     with session_scope() as session:
         repository = SqlHistoricalDataRepository(session)
         if not refresh:
             return repository.coverage(request)
         provider = AlpacaHistoricalProvider(client=_client(), settings=get_settings())
-        return HistoricalDataService(repository, provider).get(request)
+        return HistoricalDataService(
+            repository,
+            provider,
+            negative_gap_cache=_NEGATIVE_GAP_CACHE,
+        ).get(request, repair_missing=repair_missing)
 
 
 def get_benchmark_daily_closes(
@@ -113,6 +140,7 @@ def get_benchmark_daily_closes(
     end: date | None = None,
     *,
     refresh: bool = True,
+    symbol_starts: dict[str, date] | None = None,
 ) -> pd.DataFrame:
     """Return dividend-adjusted benchmark closes for total-return comparisons only."""
     return get_daily_closes(
@@ -121,4 +149,5 @@ def get_benchmark_daily_closes(
         end,
         adjustment=Adjustment.ALL,
         refresh=refresh,
+        symbol_starts=symbol_starts,
     )

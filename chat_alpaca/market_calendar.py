@@ -18,6 +18,12 @@ from pandas.tseries.holiday import (
 
 NEW_YORK = ZoneInfo("America/New_York")
 DAILY_BAR_READY_TIME = time(16, 15)
+AD_HOC_FULL_DAY_CLOSURES = frozenset(
+    {
+        date(2018, 12, 5),  # National day of mourning for President George H. W. Bush.
+        date(2025, 1, 9),  # National day of mourning for President Jimmy Carter.
+    }
+)
 
 
 def format_eastern_timestamp(value: datetime | None) -> str:
@@ -78,4 +84,7 @@ def market_session_index(
         return pd.DatetimeIndex([])
     weekdays = pd.bdate_range(start, effective_end).normalize()
     holidays = UsEquityHolidayCalendar().holidays(start=start, end=effective_end).normalize()
-    return weekdays.difference(holidays)
+    ad_hoc = pd.DatetimeIndex(
+        sorted(day for day in AD_HOC_FULL_DAY_CLOSURES if start <= day <= effective_end)
+    )
+    return weekdays.difference(holidays.union(ad_hoc))

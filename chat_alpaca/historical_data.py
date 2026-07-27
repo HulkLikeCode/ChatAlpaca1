@@ -24,6 +24,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.orm import Session
 
 from chat_alpaca.config import Settings, get_settings
+from chat_alpaca.load_profiling import provider_fetch, repository_query
 from chat_alpaca.market_calendar import completed_session_cutoff, market_session_index
 from chat_alpaca.models import DailyBar, Instrument, MarketDataset, ProxyAssignment
 from chat_alpaca.portfolio_service import normalize_symbol
@@ -56,6 +57,7 @@ class HistoricalRequest:
     end: date
     adjustment: PriceAdjustment = PORTFOLIO_ACCOUNTING_ADJUSTMENT
     timeframe: str = "1Day"
+    required_starts: tuple[tuple[str, date], ...] = ()
 
     def __post_init__(self) -> None:
         normalized = tuple(sorted({normalize_symbol(symbol) for symbol in self.symbols}))
@@ -65,8 +67,27 @@ class HistoricalRequest:
             raise ValueError("Historical-data start date must be on or before the end date.")
         if self.timeframe != "1Day":
             raise ValueError("Phase 3 supports daily bars only.")
+        required_starts = tuple(
+            sorted(
+                (normalize_symbol(symbol), required_start)
+                for symbol, required_start in self.required_starts
+            )
+        )
+        if len({symbol for symbol, _ in required_starts}) != len(required_starts):
+            raise ValueError("Each historical symbol can have only one required start.")
+        if required_starts and {symbol for symbol, _ in required_starts} != set(normalized):
+            raise ValueError("Required starts must exactly match requested symbols.")
+        if any(
+            required_start < self.start or required_start > self.end
+            for _, required_start in required_starts
+        ):
+            raise ValueError("Required starts must remain inside the historical request.")
         object.__setattr__(self, "symbols", normalized)
         object.__setattr__(self, "adjustment", PriceAdjustment(self.adjustment))
+        object.__setattr__(self, "required_starts", required_starts)
+
+    def required_start(self, symbol: str) -> date:
+        return dict(self.required_starts).get(normalize_symbol(symbol), self.start)
 
 
 @dataclass(frozen=True)
@@ -126,6 +147,8 @@ class HistoricalCoverageResult:
     freshness: Mapping[str, datetime | None]
     usable: bool
     usability: str
+    diagnostics: tuple[str, ...] = ()
+    provenance: tuple[str, ...] = ()
 
 
 class HistoricalDataProvider(Protocol):
@@ -499,9 +522,12 @@ class SqlHistoricalDataRepository:
         )
 
     def coverage(self, request: HistoricalRequest) -> HistoricalCoverageResult:
-        rows = self.session.execute(self._candidate_query(request)).all()
+        with repository_query():
+            rows = self.session.execute(self._candidate_query(request)).all()
         selected: dict[tuple[str, date], tuple[DailyBar, MarketDataset]] = {}
-        warnings: list[str] = []
+        actionable_warnings: list[str] = []
+        diagnostics: list[str] = []
+        provenance: list[str] = []
         revisions: dict[tuple[str, str, str | None, int], set[tuple[str, date]]] = {}
         for bar, instrument, dataset in rows:
             key = (instrument.canonical_symbol, bar.bar_date)
@@ -526,7 +552,7 @@ class SqlHistoricalDataRepository:
                 if chosen_provenance == candidate_provenance:
                     revisions.setdefault(chosen_provenance, set()).add(key)
                     continue
-                warnings.append(
+                actionable_warnings.append(
                     f"Conflicting {request.adjustment.value} close for {key[0]} on {key[1]}; "
                     f"selected {chosen_dataset.source} priority "
                     f"{chosen_dataset.override_priority} over {dataset.source} priority "
@@ -541,7 +567,7 @@ class SqlHistoricalDataRepository:
             date_label = (
                 str(next(iter(dates))) if len(dates) == 1 else f"{min(dates)} through {max(dates)}"
             )
-            warnings.append(
+            provenance.append(
                 f"Historical data note: {provider.title()} updated {len(revised)} "
                 f"{request.adjustment.value}-adjusted closing prices across "
                 f"{len(symbols)} symbols on {date_label}; the newest "
@@ -553,24 +579,46 @@ class SqlHistoricalDataRepository:
         }
         for (symbol, bar_date), value in selected.items():
             by_symbol[symbol][bar_date] = value
-        expected = {
-            timestamp.date() for timestamp in market_session_index(request.start, request.end)
+        all_expected_sessions = {
+            timestamp.date()
+            for timestamp in market_session_index(request.start, request.end)
+        }
+        expected_by_symbol = {
+            symbol: {
+                day
+                for day in all_expected_sessions
+                if day >= request.required_start(symbol)
+            }
+            for symbol in request.symbols
         }
         missing_symbols = tuple(
-            sorted(symbol for symbol, values in by_symbol.items() if expected and not values)
+            sorted(
+                symbol
+                for symbol, values in by_symbol.items()
+                if expected_by_symbol[symbol] and not values
+            )
         )
         missing_ranges = {
-            symbol: _ranges(expected - set(values), expected)
+            symbol: _ranges(
+                expected_by_symbol[symbol] - set(values),
+                expected_by_symbol[symbol],
+            )
             for symbol, values in by_symbol.items()
-            if expected - set(values)
+            if expected_by_symbol[symbol] - set(values)
         }
         for symbol, ranges in missing_ranges.items():
             rendered = ", ".join(
                 str(start) if start == end else f"{start} to {end}" for start, end in ranges
             )
-            warnings.append(f"Missing daily observations for {symbol}: {rendered}.")
+            diagnostics.append(f"Missing daily observations for {symbol}: {rendered}.")
 
-        index = sorted({bar_date for values in by_symbol.values() for bar_date in values})
+        observed_index = sorted({bar_date for values in by_symbol.values() for bar_date in values})
+        index = sorted(
+            {
+                *observed_index,
+                *(day for expected in expected_by_symbol.values() for day in expected),
+            }
+        )
         frame = pd.DataFrame(index=pd.DatetimeIndex(index), columns=request.symbols, dtype=float)
         chosen_datasets: dict[int, MarketDataset] = {}
         freshness: dict[str, datetime | None] = {}
@@ -586,24 +634,32 @@ class SqlHistoricalDataRepository:
         }
         frame.attrs["freshness"] = freshness
         frame.attrs["adjustment"] = request.adjustment.value
-        coverage_dates = list(index)
+        coverage_dates = list(observed_index)
         sources = [dataset.source for dataset in chosen_datasets.values()]
         feeds = [dataset.feed for dataset in chosen_datasets.values()]
         for dataset in chosen_datasets.values():
             try:
                 stored_warnings = json.loads(dataset.validation_warnings)
-                warnings.extend(
-                    warning
-                    for warning in stored_warnings
-                    if _warning_applies_to_symbols(warning, request.symbols)
-                )
+                for warning in stored_warnings:
+                    if not _warning_applies_to_symbols(warning, request.symbols):
+                        continue
+                    if _OPTIONAL_NORMALIZATION_WARNING.fullmatch(str(warning)):
+                        diagnostics.append(warning)
+                    elif _NO_BARS_WARNING.fullmatch(str(warning)):
+                        diagnostics.append(warning)
+                    else:
+                        actionable_warnings.append(warning)
             except (json.JSONDecodeError, TypeError):
-                warnings.append(f"Dataset {dataset.id} has unreadable stored validation warnings.")
+                diagnostics.append(
+                    f"Dataset {dataset.id} has unreadable stored validation warnings."
+                )
         frame.attrs["dataset_ids"] = tuple(sorted(chosen_datasets))
         frame.attrs["source"] = _collapsed(sources) or "none"
         frame.attrs["feed"] = _collapsed(feeds)
-        compacted_warnings = _compact_optional_normalization_warnings(warnings)
-        frame.attrs["warnings"] = compacted_warnings
+        compacted_diagnostics = _compact_optional_normalization_warnings(diagnostics)
+        frame.attrs["warnings"] = tuple(dict.fromkeys(actionable_warnings))
+        frame.attrs["diagnostics"] = compacted_diagnostics
+        frame.attrs["provenance"] = tuple(dict.fromkeys(provenance))
         complete = not missing_symbols and not missing_ranges
         usability = (
             "complete for the requested calculation"
@@ -619,10 +675,12 @@ class SqlHistoricalDataRepository:
             coverage_end=max(coverage_dates, default=None),
             missing_symbols=missing_symbols,
             missing_date_ranges=missing_ranges,
-            warnings=compacted_warnings,
+            warnings=tuple(dict.fromkeys(actionable_warnings)),
             freshness=freshness,
             usable=complete,
             usability=usability,
+            diagnostics=compacted_diagnostics,
+            provenance=tuple(dict.fromkeys(provenance)),
         )
 
     def record_proxy(
@@ -726,7 +784,12 @@ class AlpacaHistoricalProvider:
             feed=feed,
         )
         self.rate_limiter.wait()
-        frame = self.client.get_stock_bars(provider_request).df
+        with provider_fetch(
+            symbol_count=len(request.symbols),
+            start=request.start,
+            end=request.end,
+        ):
+            frame = self.client.get_stock_bars(provider_request).df
         bars = self._bars(frame, request.symbols)
         returned = {bar.symbol for bar in bars}
         warnings = tuple(
@@ -792,8 +855,64 @@ class AlpacaHistoricalProvider:
         return tuple(result)
 
 
+class NegativeGapCache:
+    """Process-local TTL suppression for provider-confirmed empty bounded ranges."""
+
+    def __init__(self, ttl: timedelta = timedelta(hours=24)) -> None:
+        self.ttl = ttl
+        self._entries: dict[
+            tuple[str, date, date, PriceAdjustment, str], datetime
+        ] = {}
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _key(
+        symbol: str,
+        start: date,
+        end: date,
+        adjustment: PriceAdjustment,
+        timeframe: str,
+    ) -> tuple[str, date, date, PriceAdjustment, str]:
+        return (normalize_symbol(symbol), start, end, adjustment, timeframe)
+
+    def contains(
+        self,
+        symbol: str,
+        start: date,
+        end: date,
+        adjustment: PriceAdjustment,
+        timeframe: str,
+        *,
+        now: datetime,
+    ) -> bool:
+        key = self._key(symbol, start, end, adjustment, timeframe)
+        with self._lock:
+            expires_at = self._entries.get(key)
+            if expires_at is None:
+                return False
+            if expires_at <= now:
+                self._entries.pop(key, None)
+                return False
+            return True
+
+    def record(
+        self,
+        symbol: str,
+        start: date,
+        end: date,
+        adjustment: PriceAdjustment,
+        timeframe: str,
+        *,
+        now: datetime,
+    ) -> None:
+        with self._lock:
+            self._entries[
+                self._key(symbol, start, end, adjustment, timeframe)
+            ] = now + self.ttl
+
+
 class HistoricalDataService:
-    """Resolve durable data first and fetch only absent ranges from a provider."""
+    """Resolve durable data first; ordinary refreshes fetch only initial data and stale tails."""
 
     def __init__(
         self,
@@ -802,13 +921,21 @@ class HistoricalDataService:
         *,
         stale_after: timedelta = timedelta(hours=12),
         clock: Callable[[], datetime] | None = None,
+        negative_gap_cache: NegativeGapCache | None = None,
     ) -> None:
         self.repository = repository
         self.provider = provider
         self.stale_after = stale_after
         self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.negative_gap_cache = negative_gap_cache or NegativeGapCache()
 
-    def get(self, request: HistoricalRequest, *, refresh: bool = True) -> HistoricalCoverageResult:
+    def get(
+        self,
+        request: HistoricalRequest,
+        *,
+        refresh: bool = True,
+        repair_missing: bool = False,
+    ) -> HistoricalCoverageResult:
         cached = self.repository.coverage(request)
         if not refresh:
             return cached
@@ -826,28 +953,60 @@ class HistoricalDataService:
             for symbol, fetched_at in cached.freshness.items()
             if fetched_at is None or now - _aware(fetched_at) > self.stale_after
         }
+        if effective_end is None:
+            return cached
         symbols_by_range: dict[tuple[date, date], set[str]] = {}
-        for symbol, missing_ranges in cached.missing_date_ranges.items():
-            for missing_range in missing_ranges:
-                if effective_end is not None and missing_range[0] <= effective_end:
-                    symbols_by_range.setdefault(
-                        (missing_range[0], min(missing_range[1], effective_end)), set()
-                    ).add(symbol)
-        for symbol in stale_symbols - set(cached.missing_date_ranges):
-            if (
-                cached.coverage_end is not None
-                and effective_end is not None
-                and cached.coverage_end <= effective_end
-            ):
-                symbols_by_range.setdefault((cached.coverage_end, effective_end), set()).add(symbol)
+        for symbol in request.symbols:
+            values = (
+                cached.data[symbol].dropna()
+                if symbol in cached.data
+                else pd.Series(dtype=float)
+            )
+            if values.empty:
+                fetch_start = request.required_start(symbol)
+                if fetch_start <= effective_end:
+                    symbols_by_range.setdefault((fetch_start, effective_end), set()).add(symbol)
+                continue
+
+            if repair_missing:
+                for missing_start, missing_end in cached.missing_date_ranges.get(symbol, ()):
+                    if missing_start <= effective_end:
+                        symbols_by_range.setdefault(
+                            (missing_start, min(missing_end, effective_end)), set()
+                        ).add(symbol)
+
+            if symbol not in stale_symbols:
+                continue
+            latest = pd.Timestamp(values.index.max()).date()
+            tail_start = latest
+            if tail_start <= effective_end:
+                symbols_by_range.setdefault((tail_start, effective_end), set()).add(symbol)
+
         for (range_start, range_end), symbols in sorted(symbols_by_range.items()):
             fetch_start = max(range_start, request.start)
             fetch_end = min(range_end, effective_end) if effective_end is not None else None
             if fetch_end is None or fetch_start > fetch_end:
                 continue
+            eligible_symbols = tuple(
+                sorted(
+                    symbol
+                    for symbol in symbols
+                    if repair_missing
+                    or not self.negative_gap_cache.contains(
+                        symbol,
+                        fetch_start,
+                        fetch_end,
+                        request.adjustment,
+                        request.timeframe,
+                        now=now,
+                    )
+                )
+            )
+            if not eligible_symbols:
+                continue
             response = self.provider.fetch(
                 HistoricalRequest(
-                    tuple(symbols),
+                    eligible_symbols,
                     fetch_start,
                     fetch_end,
                     request.adjustment,
@@ -855,6 +1014,16 @@ class HistoricalDataService:
                 )
             )
             self.repository.persist(response)
+            returned_symbols = {bar.symbol for bar in response.bars}
+            for symbol in set(eligible_symbols) - returned_symbols:
+                self.negative_gap_cache.record(
+                    symbol,
+                    fetch_start,
+                    fetch_end,
+                    request.adjustment,
+                    request.timeframe,
+                    now=now,
+                )
         return self.repository.coverage(request)
 
 

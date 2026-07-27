@@ -22,6 +22,7 @@ from chat_alpaca.reports import (
     assemble_selected_portfolio_valuation,
     build_portfolio_calculation_context,
     comparison_acquisition_plan,
+    current_valuation_request,
     historical_symbol_universe,
     overlay_intraday_performance,
 )
@@ -135,8 +136,42 @@ def test_universe_and_acquisition_plan_own_adjustment_and_baseline_policy() -> N
     assert plan.portfolio.start == date(2026, 1, 3)
     assert plan.portfolio.price_policy == "portfolio_accounting"
     assert plan.portfolio.symbols == ("ABC", "OLD", "SPY")
-    assert plan.benchmark.start == date(2026, 1, 10)
+    assert plan.benchmark.start == date(2026, 1, 3)
     assert plan.benchmark.price_policy == "benchmark_total_return"
+
+
+def test_symbol_specific_windows_follow_first_relevant_exposure() -> None:
+    portfolio = _portfolio()
+    portfolio.holdings.append(
+        HoldingLot(
+            symbol="CAVA",
+            shares=Decimal("2"),
+            acquired_on=date(2026, 1, 15),
+            cost_basis=Decimal("20"),
+        )
+    )
+
+    plan = comparison_acquisition_plan(
+        [portfolio],
+        date(2026, 1, 1),
+        date(2026, 1, 31),
+        ("SPY",),
+    )
+    starts = dict(plan.portfolio.required_starts)
+
+    assert starts["ABC"] == date(2025, 12, 26)
+    assert starts["OLD"] == date(2025, 12, 26)
+    assert starts["CAVA"] == date(2026, 1, 8)
+    assert starts["SPY"] == date(2025, 12, 25)
+
+
+def test_current_valuation_request_is_recent_and_held_symbols_only() -> None:
+    request = current_valuation_request([_portfolio()], date(2026, 1, 31))
+
+    assert request.symbols == ("ABC",)
+    assert request.start == date(2026, 1, 17)
+    assert request.end == date(2026, 1, 31)
+    assert request.required_starts == (("ABC", date(2026, 1, 17)),)
 
 
 def test_portfolio_card_sums_selected_range_dividends() -> None:
@@ -199,6 +234,22 @@ def test_selected_valuation_reconciles_rows_and_aggregate_before_display_roundin
     assert report.cash == sum((row.cash for row in report.rows), Decimal("0"))
     for row in report.rows:
         assert row.total_portfolio_value == row.holdings_market_value + row.cash
+
+
+def test_current_valuation_can_be_complete_despite_old_historical_diagnostics() -> None:
+    portfolio = _portfolio()
+    closes = pd.DataFrame(
+        {"ABC": [25.0]},
+        index=pd.to_datetime(["2026-01-20"]),
+    )
+    closes.attrs["diagnostics"] = (
+        "Missing daily observations for ABC: 2020-01-02.",
+    )
+
+    report = assemble_selected_portfolio_valuation([portfolio], closes)
+
+    assert report.is_complete
+    assert report.total_portfolio_value == Decimal("25.0")
 
 
 def test_selected_valuation_keeps_incomplete_holdings_unavailable_not_zero() -> None:

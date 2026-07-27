@@ -6,6 +6,7 @@ from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
 import pandas as pd
@@ -52,6 +53,7 @@ from chat_alpaca.hypothetical import (
     load_hypothetical_scenarios,
     save_hypothetical_scenario,
 )
+from chat_alpaca.load_profiling import LoadProfile, profile_rerun
 from chat_alpaca.market_calendar import format_eastern_timestamp
 from chat_alpaca.market_data import MarketDataUnavailable
 from chat_alpaca.models import OrderAllocation, Portfolio, PortfolioTransaction
@@ -89,7 +91,6 @@ from chat_alpaca.presentation import (
     market_context_display_frame,
     matching_date_preset,
     monte_carlo_hover_text,
-    nearest_hundred,
     reconciled_rounded_valuation,
     retirement_date_for_horizon,
     sorted_hover_text,
@@ -126,6 +127,7 @@ from chat_alpaca.reports import (
     assemble_selected_portfolio_valuation,
     build_portfolio_calculation_context,
     comparison_acquisition_plan,
+    current_valuation_request,
     overlay_intraday_performance,
     portfolio_acquisition_request,
     with_portfolio_reconstruction,
@@ -153,6 +155,9 @@ from chat_alpaca.trading import (
 )
 
 LOGGER = logging.getLogger(__name__)
+DEEP_HISTORY_PAGES = frozenset(
+    {"Overview", "Monitor", "Compare", "Forecast", "Hypothetical"}
+)
 
 BENCHMARKS = {
     "SPY": "S&P 500 large-cap U.S. equity benchmark ETF",
@@ -423,6 +428,17 @@ def render_master_controls(
 def get_prices(
     portfolios: list[Portfolio], report_start: date, report_end: date
 ) -> tuple[pd.DataFrame, str | None]:
+    """Load the lightweight, held-symbol current valuation window."""
+    request = current_valuation_request(portfolios, date.today())
+    if not request.symbols:
+        return pd.DataFrame(), None
+    return _historical_data_with_cache_fallback(request)
+
+
+def get_historical_prices(
+    portfolios: list[Portfolio], report_start: date, report_end: date
+) -> tuple[pd.DataFrame, str | None]:
+    """Lazily load symbol-specific history for an active analytics tab."""
     inception_candidates = [
         transaction.transaction_date
         for portfolio in portfolios
@@ -435,6 +451,11 @@ def get_prices(
     return _historical_data_with_cache_fallback(request)
 
 
+def page_requires_deep_history(page: str) -> bool:
+    """Return whether an active page performs calculations needing long history."""
+    return page in DEEP_HISTORY_PAGES
+
+
 def render_master_valuation_summary(
     portfolios: list[Portfolio],
     closes: pd.DataFrame,
@@ -444,13 +465,18 @@ def render_master_valuation_summary(
     report = assemble_selected_portfolio_valuation(portfolios, closes, calculation_context)
 
     def display(value: object) -> str:
-        rounded = nearest_hundred(value)
-        return f"${rounded:,.0f}" if rounded is not None else "Unavailable"
+        return f"${value:,.0f}" if value is not None else "Unavailable"
+
+    rounded = reconciled_rounded_valuation(
+        report.total_portfolio_value,
+        report.holdings_market_value,
+        report.cash,
+    )
 
     cells = (
-        ("TPV", "Total selected portfolio value", report.total_portfolio_value),
-        ("Holdings", "Selected portfolios’ total holdings value", report.holdings_market_value),
-        ("Cash", "Selected portfolios’ total cash value", report.cash),
+        ("TPV", "Total selected portfolio value", rounded.total),
+        ("Holdings", "Selected portfolios’ total holdings value", rounded.holdings),
+        ("Cash", "Selected portfolios’ total cash value", rounded.cash),
     )
     st.markdown(
         '<div class="master-value-strip" role="table" '
@@ -614,6 +640,101 @@ def _indicative_performance_pulse(portfolios: list[Portfolio], closes: pd.DataFr
         return None
 
 
+def _portfolio_performance_table_html(
+    report,
+    *,
+    regular_market_hours: bool,
+    pulse,
+    fresh_portfolios: set[str],
+) -> str:
+    """Build the accessible read-only performance table with explicit alignment."""
+    columns = (
+        ("Portfolio", "text"),
+        ("TPV", "money"),
+        ("Holdings", "money"),
+        ("Cash", "money"),
+        ("All-time gain/loss", "money"),
+        ("Daily gain/loss", "money"),
+        ("Custom gain/loss", "money"),
+        ("Alpha", "percent"),
+        ("Beta", "decimal"),
+        ("Observations", "integer"),
+    )
+
+    def formatted(value: object, kind: str) -> str:
+        if value is None or pd.isna(value):
+            return "Unavailable"
+        if kind == "money":
+            return f"${float(value):,.0f}"
+        if kind == "percent":
+            return f"{float(value) * 100:.2f}%"
+        if kind == "decimal":
+            return f"{float(value):.2f}"
+        if kind == "integer":
+            return f"{int(value)}"
+        return str(value)
+
+    headers = "".join(
+        f'<th scope="col" class="{"text" if kind == "text" else "numeric"}-cell">'
+        f"{escape(label)}</th>"
+        for label, kind in columns
+    )
+    body_rows = []
+    for row in report.rows:
+        rounded = reconciled_rounded_valuation(
+            row.total_portfolio_value,
+            row.holdings_market_value,
+            row.cash,
+        )
+        values = (
+            row.portfolio,
+            rounded.total,
+            rounded.holdings,
+            rounded.cash,
+            row.all_time,
+            row.daily,
+            row.custom,
+            row.alpha,
+            row.beta,
+            row.alpha_beta_observations,
+        )
+        stale = (
+            regular_market_hours
+            and pulse is not None
+            and row.portfolio not in fresh_portfolios
+        )
+        cells = [
+            f'<th scope="row" class="text-cell">{escape(formatted(values[0], "text"))}</th>'
+        ]
+        for (label, kind), value in zip(columns[1:], values[1:], strict=True):
+            stale_class = (
+                " stale-value"
+                if stale
+                and label
+                in {
+                    "TPV",
+                    "Holdings",
+                    "All-time gain/loss",
+                    "Daily gain/loss",
+                    "Custom gain/loss",
+                }
+                else ""
+            )
+            cells.append(
+                f'<td class="numeric-cell{stale_class}" data-label="{escape(label)}">'
+                f"{escape(formatted(value, kind))}</td>"
+            )
+        body_rows.append("<tr>" + "".join(cells) + "</tr>")
+    return (
+        '<div class="portfolio-performance-scroll" role="region" tabindex="0" '
+        'aria-label="Portfolio gain and loss table">'
+        '<table class="portfolio-performance-table">'
+        f"<thead><tr>{headers}</tr></thead>"
+        f"<tbody>{''.join(body_rows)}</tbody>"
+        "</table></div>"
+    )
+
+
 def _render_portfolio_performance_table(
     report,
     *,
@@ -622,104 +743,15 @@ def _render_portfolio_performance_table(
     fresh_portfolios: set[str],
     key_prefix: str,
 ) -> None:
-    performance = pd.DataFrame(
-        [
-            {
-                "Portfolio": row.portfolio,
-                "TPV": row.total_portfolio_value,
-                "Holdings": row.holdings_market_value,
-                "Cash": row.cash,
-                "All-time gain/loss": row.all_time,
-                "Daily gain/loss": row.daily,
-                "Custom gain/loss": row.custom,
-                "Alpha": (row.alpha * 100 if row.alpha is not None else None),
-                "Beta": row.beta,
-                "Observations": row.alpha_beta_observations,
-                "_stale": regular_market_hours
-                and pulse is not None
-                and row.portfolio not in fresh_portfolios,
-            }
-            for row in report.rows
-        ]
-    )
-    stale_performance_rows = performance.pop("_stale")
-    for index, row in performance.iterrows():
-        rounded = reconciled_rounded_valuation(
-            row["TPV"],
-            row["Holdings"],
-            row["Cash"],
-        )
-        performance.loc[index, ["TPV", "Holdings", "Cash"]] = (
-            rounded.total,
-            rounded.holdings,
-            rounded.cash,
-        )
-    performance_display = (
-        _style_stale_values(
-            performance,
-            stale_performance_rows,
-            (
-                "TPV",
-                "Holdings",
-                "All-time gain/loss",
-                "Daily gain/loss",
-                "Custom gain/loss",
-            ),
-        )
-        if regular_market_hours and pulse is not None
-        else performance
-    )
-    performance_styler = (
-        performance_display
-        if hasattr(performance_display, "set_table_styles")
-        else performance_display.style
-    )
-    performance_styler = performance_styler.format(
-        {
-            column: lambda value: (
-                f"${float(value):,.0f}" if value is not None and pd.notna(value) else "Unavailable"
-            )
-            for column in ("TPV", "Holdings", "Cash")
-        }
-    )
-    st.dataframe(
-        purple_header_table(performance_styler),
-        hide_index=True,
-        width="stretch",
-        column_order=[
-            "Portfolio",
-            "TPV",
-            "Holdings",
-            "Cash",
-            "All-time gain/loss",
-            "Daily gain/loss",
-            "Custom gain/loss",
-            "Alpha",
-            "Beta",
-            "Observations",
-        ],
-        column_config={
-            "Portfolio": st.column_config.TextColumn(alignment="left"),
-            **{
-                column: st.column_config.NumberColumn(alignment="right")
-                for column in ("TPV", "Holdings", "Cash")
-            },
-            **{
-                column: st.column_config.NumberColumn(
-                    format="$%,.0f",
-                    alignment="right",
-                )
-                for column in (
-                    "All-time gain/loss",
-                    "Daily gain/loss",
-                    "Custom gain/loss",
-                )
-            },
-            "Alpha": st.column_config.NumberColumn(format="%.2f%%", alignment="right"),
-            "Beta": st.column_config.NumberColumn(format="%.2f", alignment="right"),
-            "Observations": st.column_config.NumberColumn(format="%d", alignment="right"),
-        },
-        key=f"{key_prefix}_portfolio_gain_loss",
+    del key_prefix  # The semantic table has no generated widget state.
+    st.markdown(
+        _portfolio_performance_table_html(
+            report,
+            regular_market_hours=regular_market_hours,
+            pulse=pulse,
+            fresh_portfolios=fresh_portfolios,
+        ),
+        unsafe_allow_html=True,
     )
 
 
@@ -2760,7 +2792,7 @@ def render_trade_admin(portfolios: list[Portfolio], *, editable: bool) -> None:
             st.caption("No assigned orders have been submitted yet.")
 
 
-def render_architecture() -> None:
+def render_architecture(closes: pd.DataFrame | None = None) -> None:
     with st.expander("Extension architecture", expanded=True):
         st.caption(
             "These capabilities are designed into the service boundaries but intentionally "
@@ -2794,6 +2826,19 @@ def render_architecture() -> None:
             hide_index=True,
             width="stretch",
         )
+    diagnostics = tuple((closes.attrs.get("diagnostics", ())) if closes is not None else ())
+    provenance = tuple((closes.attrs.get("provenance", ())) if closes is not None else ())
+    with st.expander("Data Diagnostics", expanded=False):
+        if not diagnostics and not provenance:
+            st.caption("No current-valuation diagnostics or revision provenance are recorded.")
+        if diagnostics:
+            st.markdown("**Diagnostics**")
+            for message in diagnostics:
+                st.caption(message)
+        if provenance:
+            st.markdown("**Provider and revision provenance**")
+            for message in provenance:
+                st.caption(message)
 
 
 def _hypothetical_sector_inputs(
@@ -3548,27 +3593,37 @@ def render_active_monitoring(
         st.caption(CORRELATION_HEURISTIC_DISCLOSURE)
 
 
-def main() -> None:
+def _run_app(profile: LoadProfile) -> None:
     role = authenticate_access()
     if role is None:
         return
     owner = role == "admin"
     render_access_status(role)
-    all_portfolios = initialize_application()
+    with profile.phase("application_initialization"):
+        all_portfolios = initialize_application()
     reporting_portfolios = [
         portfolio for portfolio in all_portfolios if portfolio_has_data(portfolio)
     ]
-    with st.container(key="master_shell"):
-        selected_portfolios, master_start, master_end = render_master_controls(reporting_portfolios)
-        closes, data_note = get_prices(selected_portfolios, master_start, master_end)
-        calculation_context = build_portfolio_calculation_context(
-            selected_portfolios,
-            closes,
-            include_reconstruction=False,
-        )
-        render_master_valuation_summary(selected_portfolios, closes, calculation_context)
-        if data_note:
-            st.caption(data_note)
+    with profile.phase("master_controls_and_valuation"):
+        with st.container(key="master_shell"):
+            selected_portfolios, master_start, master_end = render_master_controls(
+                reporting_portfolios
+            )
+            valuation_closes, valuation_note = get_prices(
+                selected_portfolios, master_start, master_end
+            )
+            valuation_context = build_portfolio_calculation_context(
+                selected_portfolios,
+                valuation_closes,
+                include_reconstruction=False,
+            )
+            render_master_valuation_summary(
+                selected_portfolios,
+                valuation_closes,
+                valuation_context,
+            )
+            if valuation_note:
+                st.caption(valuation_note)
     if flash := st.session_state.pop("flash", None):
         st.info(flash)
     labels = [
@@ -3584,10 +3639,32 @@ def main() -> None:
     if st.session_state.get("active_page") not in {None, *labels}:
         st.session_state.active_page = labels[0]
     tabs = st.tabs(labels, key="active_page", on_change="rerun")
+    active_index = next((index for index, tab in enumerate(tabs) if tab.open), 0)
+    if page_requires_deep_history(labels[active_index]):
+        with profile.phase("historical_acquisition"):
+            closes, data_note = get_historical_prices(
+                selected_portfolios,
+                master_start,
+                master_end,
+            )
+            calculation_context = build_portfolio_calculation_context(
+                selected_portfolios,
+                closes,
+                include_reconstruction=False,
+            )
+    else:
+        closes = valuation_closes
+        data_note = valuation_note
+        calculation_context = valuation_context
     benchmark_closes = pd.DataFrame()
     benchmark_note = None
     if any(tabs[index].open for index in (0, 2, 4)):
-        benchmark_closes, benchmark_note = get_alpha_beta_benchmark(master_start, master_end)
+        with profile.phase("historical_acquisition"):
+            benchmark_closes, benchmark_note = get_alpha_beta_benchmark(
+                master_start,
+                master_end,
+            )
+    active_tab_started = perf_counter()
     if tabs[0].open:
         with tabs[0]:
             render_overview(
@@ -3637,7 +3714,7 @@ def main() -> None:
             render_trade_admin(reporting_portfolios, editable=owner)
     elif tabs[7].open:
         with tabs[7]:
-            render_architecture()
+            render_architecture(valuation_closes)
     if benchmark_note:
         st.caption(
             (
@@ -3647,6 +3724,12 @@ def main() -> None:
             )
             + benchmark_note
         )
+    profile.phases["active_tab_build"] = perf_counter() - active_tab_started
+
+
+def main() -> None:
+    with profile_rerun() as profile:
+        _run_app(profile)
 
 
 if __name__ == "__main__":

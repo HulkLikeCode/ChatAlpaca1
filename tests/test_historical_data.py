@@ -283,7 +283,8 @@ def test_stored_optional_warnings_are_compacted_without_changing_audit_detail(se
     stored = json.loads(dataset.validation_warnings)
     assert len(stored) == 5
     assert all("vwap was invalid and normalized to None" in warning for warning in stored)
-    assert result.warnings == (
+    assert result.warnings == ()
+    assert result.diagnostics == (
         "Historical data note: CRML VWAP was unavailable for 5 sessions "
         "from 7/18/22 through 7/22/22; confirmed OHLC values remain usable.",
     )
@@ -317,7 +318,8 @@ def test_optional_warning_compaction_groups_each_symbol_and_field(session) -> No
     result = repository.coverage(HistoricalRequest(("CRML", "XYZ"), first_day, second_day))
 
     assert result.usable
-    assert result.warnings == (
+    assert result.warnings == ()
+    assert result.diagnostics == (
         "Historical data note: CRML volume was unavailable for 1 session on 7/18/22; "
         "confirmed OHLC values remain usable.",
         "Historical data note: XYZ trade count was unavailable for 2 sessions "
@@ -333,7 +335,8 @@ def test_duplicate_optional_warning_is_shown_once_per_report(session) -> None:
 
     result = repository.coverage(HistoricalRequest(("CRML",), day, day))
 
-    assert result.warnings == (
+    assert result.warnings == ()
+    assert result.diagnostics == (
         "Historical data note: CRML VWAP was unavailable for 1 session on 7/18/22; "
         "confirmed OHLC values remain usable.",
     )
@@ -353,7 +356,7 @@ def test_essential_exclusions_remain_actionable_after_warning_compaction(session
     result = repository.coverage(HistoricalRequest(("BAD", "GOOD"), day, day))
 
     assert any("BAD 2022-07-18: OHLC values" in warning for warning in result.warnings)
-    assert any("Missing daily observations for BAD" in warning for warning in result.warnings)
+    assert any("Missing daily observations for BAD" in item for item in result.diagnostics)
     assert not any(warning.startswith("Historical data note: BAD") for warning in result.warnings)
 
 
@@ -457,7 +460,7 @@ def test_equal_source_revisions_are_consolidated_without_conflict_warning(sessio
     assert result.data.loc[pd.Timestamp(day), "ABC"] == 10
     assert result.data.loc[pd.Timestamp(day), "XYZ"] == 20
     assert not any(item.startswith("Conflicting") for item in result.warnings)
-    revisions = [item for item in result.warnings if item.startswith("Historical data note:")]
+    revisions = [item for item in result.provenance if item.startswith("Historical data note:")]
     assert len(revisions) == 1
     assert "updated 2 split-adjusted closing prices across 2 symbols" in revisions[0]
     assert "newest IEX values are in use" in revisions[0]
@@ -483,6 +486,93 @@ def test_partial_symbol_coverage_and_missing_dates_are_explicit(session) -> None
     assert result.missing_date_ranges["MISSING"] == ((date(2026, 1, 5), date(2026, 1, 7)),)
     assert not result.usable
     assert pd.isna(result.data.loc[pd.Timestamp("2026-01-05"), "MISSING"])
+
+
+def test_symbol_required_start_excludes_pre_exposure_dates_from_missing_coverage(session) -> None:
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(
+        _dataset(
+            (
+                _bar("CAVA", date(2026, 1, 7)),
+                _bar("CAVA", date(2026, 1, 8)),
+                _bar("CAVA", date(2026, 1, 9)),
+            )
+        )
+    )
+    request = HistoricalRequest(
+        ("CAVA",),
+        date(2026, 1, 5),
+        date(2026, 1, 9),
+        required_starts=(("CAVA", date(2026, 1, 7)),),
+    )
+
+    result = repository.coverage(request)
+
+    assert result.usable
+    assert result.missing_date_ranges == {}
+    assert not any("2026-01-05" in item for item in result.diagnostics)
+
+
+def test_genuine_post_start_gap_remains_null_and_diagnostic(session) -> None:
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(
+        _dataset(
+            (
+                _bar("CAVA", date(2026, 1, 7)),
+                _bar("CAVA", date(2026, 1, 9)),
+            )
+        )
+    )
+    request = HistoricalRequest(
+        ("CAVA",),
+        date(2026, 1, 5),
+        date(2026, 1, 9),
+        required_starts=(("CAVA", date(2026, 1, 7)),),
+    )
+
+    result = repository.coverage(request)
+
+    assert pd.isna(result.data.loc[pd.Timestamp("2026-01-08"), "CAVA"])
+    assert result.missing_date_ranges == {
+        "CAVA": ((date(2026, 1, 8), date(2026, 1, 8)),)
+    }
+    assert any("2026-01-08" in item for item in result.diagnostics)
+
+
+def test_permanent_ancient_gap_is_not_retried_by_normal_refresh(session) -> None:
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(
+        _dataset(
+            (
+                _bar("ABC", date(2026, 1, 5)),
+                _bar("ABC", date(2026, 1, 7)),
+            )
+        )
+    )
+    provider = _Provider()
+    service = HistoricalDataService(repository, provider)
+    request = HistoricalRequest(("ABC",), date(2026, 1, 5), date(2026, 1, 7))
+
+    first = service.get(request)
+    second = service.get(request)
+
+    assert first.missing_date_ranges == second.missing_date_ranges == {
+        "ABC": ((date(2026, 1, 6), date(2026, 1, 6)),)
+    }
+    assert provider.requests == []
+
+
+def test_initial_multi_symbol_fetch_is_bounded_to_one_provider_call(session) -> None:
+    provider = _Provider()
+    service = HistoricalDataService(SqlHistoricalDataRepository(session), provider)
+
+    result = service.get(
+        HistoricalRequest(("ABC", "XYZ"), date(2026, 1, 5), date(2026, 1, 7))
+    )
+
+    assert result.usable
+    assert len(provider.requests) == 1
+    assert provider.requests[0].symbols == ("ABC", "XYZ")
 
 
 @pytest.mark.parametrize(
@@ -518,6 +608,27 @@ def test_exchange_holidays_are_not_missing_coverage(
     assert not any("Missing daily observations" in warning for warning in result.warnings)
 
 
+def test_january_9_2025_is_not_missing_for_any_requested_symbol(session) -> None:
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(
+        _dataset(
+            tuple(
+                _bar(symbol, day)
+                for symbol in ("ABC", "XYZ")
+                for day in (date(2025, 1, 8), date(2025, 1, 10))
+            )
+        )
+    )
+
+    result = repository.coverage(
+        HistoricalRequest(("ABC", "XYZ"), date(2025, 1, 8), date(2025, 1, 10))
+    )
+
+    assert result.usable
+    assert result.missing_date_ranges == {}
+    assert date(2025, 1, 9) not in set(result.data.index.date)
+
+
 def test_dataset_warning_for_unrequested_symbol_is_not_replayed(session) -> None:
     repository = SqlHistoricalDataRepository(session)
     repository.persist(
@@ -535,7 +646,7 @@ def test_dataset_warning_for_unrequested_symbol_is_not_replayed(session) -> None
     requested = repository.coverage(
         HistoricalRequest(("AAPL", "SPAXX"), date(2026, 7, 17), date(2026, 7, 17))
     )
-    assert "Alpaca returned no split daily bars for SPAXX." in requested.warnings
+    assert "Alpaca returned no split daily bars for SPAXX." in requested.diagnostics
 
 
 def test_incremental_refresh_does_not_refetch_covered_peer_symbols(session) -> None:
