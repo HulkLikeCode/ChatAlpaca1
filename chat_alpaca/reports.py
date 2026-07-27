@@ -24,6 +24,24 @@ from chat_alpaca.portfolio_service import money, portfolio_cost
 from chat_alpaca.reconstruction import ReconstructionResult
 
 BASELINE_LOOKBACK_DAYS = 7
+CURRENT_VALUATION_LOOKBACK_DAYS = 14
+
+
+@dataclass(frozen=True, order=True)
+class SymbolHistoryWindow:
+    """One symbol's calculation-required historical interval."""
+
+    symbol: str
+    start: date
+    end: date
+
+    def __post_init__(self) -> None:
+        normalized = self.symbol.strip().upper()
+        if not normalized:
+            raise ValueError("A symbol history window requires a symbol.")
+        if self.start > self.end:
+            raise ValueError("A symbol history window start must be on or before its end.")
+        object.__setattr__(self, "symbol", normalized)
 
 
 @dataclass(frozen=True)
@@ -32,6 +50,26 @@ class HistoricalDataRequest:
     start: date
     end: date
     price_policy: Literal["portfolio_accounting", "benchmark_total_return"]
+    symbol_windows: tuple[SymbolHistoryWindow, ...] = ()
+
+    def __post_init__(self) -> None:
+        normalized = tuple(sorted({symbol.strip().upper() for symbol in self.symbols if symbol}))
+        if self.start > self.end:
+            raise ValueError("Historical-data start must be on or before its end.")
+        windows = tuple(sorted(self.symbol_windows))
+        window_symbols = tuple(window.symbol for window in windows)
+        if len(set(window_symbols)) != len(window_symbols):
+            raise ValueError("A historical-data request can contain one window per symbol.")
+        if windows and set(window_symbols) != set(normalized):
+            raise ValueError("Symbol windows must exactly match the requested symbols.")
+        if any(window.start < self.start or window.end > self.end for window in windows):
+            raise ValueError("Symbol windows must remain inside the request bounds.")
+        object.__setattr__(self, "symbols", normalized)
+        object.__setattr__(self, "symbol_windows", windows)
+
+    @property
+    def required_starts(self) -> tuple[tuple[str, date], ...]:
+        return tuple((window.symbol, window.start) for window in self.symbol_windows)
 
 
 @dataclass(frozen=True)
@@ -184,17 +222,72 @@ def historical_symbol_universe(
     return tuple(sorted(symbols))
 
 
+def _first_relevant_dates(portfolios: list[Portfolio]) -> dict[str, date]:
+    first: dict[str, date] = {}
+    for portfolio in portfolios:
+        for lot in portfolio.holdings:
+            if lot.symbol:
+                symbol = lot.symbol.strip().upper()
+                first[symbol] = min(first.get(symbol, lot.acquired_on), lot.acquired_on)
+        for transaction in portfolio.transactions:
+            if transaction.symbol:
+                symbol = transaction.symbol.strip().upper()
+                first[symbol] = min(
+                    first.get(symbol, transaction.transaction_date),
+                    transaction.transaction_date,
+                )
+    return first
+
+
+def current_valuation_request(
+    portfolios: list[Portfolio],
+    report_end: date,
+) -> HistoricalDataRequest:
+    """Request only recent completed-session prices for currently open holdings."""
+    symbols = tuple(
+        sorted(
+            {
+                lot.symbol.strip().upper()
+                for portfolio in portfolios
+                for lot in portfolio.holdings
+                if lot.symbol
+            }
+        )
+    )
+    start = report_end - timedelta(days=CURRENT_VALUATION_LOOKBACK_DAYS)
+    return HistoricalDataRequest(
+        symbols,
+        start,
+        report_end,
+        "portfolio_accounting",
+        tuple(SymbolHistoryWindow(symbol, start, report_end) for symbol in symbols),
+    )
+
+
 def portfolio_acquisition_request(
     portfolios: list[Portfolio], report_start: date, report_end: date
 ) -> HistoricalDataRequest:
     """Apply the accounting baseline window and split-only portfolio policy."""
     if report_start > report_end:
         raise ValueError("Report start must be on or before report end.")
+    symbols = historical_symbol_universe(portfolios)
+    first_relevant = _first_relevant_dates(portfolios)
+    windows = tuple(
+        SymbolHistoryWindow(
+            symbol,
+            max(report_start, first_relevant.get(symbol, report_start))
+            - timedelta(days=BASELINE_LOOKBACK_DAYS),
+            report_end,
+        )
+        for symbol in symbols
+    )
+    request_start = min((window.start for window in windows), default=report_start)
     return HistoricalDataRequest(
-        historical_symbol_universe(portfolios),
-        report_start - timedelta(days=BASELINE_LOOKBACK_DAYS),
+        symbols,
+        request_start,
         report_end,
         "portfolio_accounting",
+        windows,
     )
 
 
@@ -208,18 +301,40 @@ def comparison_acquisition_plan(
         dict.fromkeys(symbol.strip().upper() for symbol in benchmark_symbols if symbol.strip())
     )
     portfolio_request = portfolio_acquisition_request(portfolios, report_start, report_end)
+    portfolio_windows = {window.symbol: window for window in portfolio_request.symbol_windows}
+    comparison_symbols = historical_symbol_universe(portfolios, normalized_benchmarks)
+    comparison_windows = tuple(
+        portfolio_windows.get(
+            symbol,
+            SymbolHistoryWindow(
+                symbol,
+                report_start - timedelta(days=BASELINE_LOOKBACK_DAYS),
+                report_end,
+            ),
+        )
+        for symbol in comparison_symbols
+    )
     return ComparisonAcquisitionPlan(
         HistoricalDataRequest(
-            historical_symbol_universe(portfolios, normalized_benchmarks),
-            portfolio_request.start,
+            comparison_symbols,
+            min((window.start for window in comparison_windows), default=report_start),
             report_end,
             "portfolio_accounting",
+            comparison_windows,
         ),
         HistoricalDataRequest(
             normalized_benchmarks,
-            report_start,
+            report_start - timedelta(days=BASELINE_LOOKBACK_DAYS),
             report_end,
             "benchmark_total_return",
+            tuple(
+                SymbolHistoryWindow(
+                    symbol,
+                    report_start - timedelta(days=BASELINE_LOOKBACK_DAYS),
+                    report_end,
+                )
+                for symbol in normalized_benchmarks
+            ),
         ),
     )
 
@@ -236,12 +351,14 @@ def acquire_historical_data(
             request.start,
             request.end,
             refresh=refresh,
+            symbol_starts=dict(request.required_starts),
         )
     return get_daily_closes(
         list(request.symbols),
         request.start,
         request.end,
         refresh=refresh,
+        symbol_starts=dict(request.required_starts),
     )
 
 
