@@ -4,6 +4,7 @@ import json
 import os
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -368,6 +369,86 @@ def test_purple_header_style_is_scoped_to_the_table_header() -> None:
     styled = purple_header_table(pd.DataFrame({"Alpha": [1.0]}))
 
     assert styled.table_styles == [{"selector": "th", "props": [("color", VIOLET_COLOR)]}]
+
+
+def test_historical_data_notes_are_subdued_but_essential_warnings_are_actionable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captions: list[str] = []
+    warnings: list[str] = []
+    monkeypatch.setattr(dashboard.st, "caption", captions.append)
+    monkeypatch.setattr(dashboard.st, "warning", warnings.append)
+
+    note = (
+        "Historical data note: CRML VWAP was unavailable for 5 sessions "
+        "from 7/18/22 through 7/22/22; confirmed OHLC values remain usable."
+    )
+    essential = "CRML 2022-07-18: prices must be positive."
+    dashboard._render_warning(note)
+    dashboard._render_warning(essential)
+
+    assert captions == [note]
+    assert warnings == [essential]
+
+
+def test_gain_loss_table_reconciles_display_and_scopes_numeric_alignment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_row = SimpleNamespace(
+        portfolio="Example",
+        total_portfolio_value=187_600.0,
+        holdings_market_value=127_850.0,
+        cash=59_750.0,
+        all_time=1_000.0,
+        daily=200.0,
+        custom=300.0,
+        alpha=0.0123,
+        beta=0.95,
+        alpha_beta_observations=60,
+    )
+    captured: dict[str, object] = {}
+
+    def capture(data, **kwargs) -> None:
+        captured["data"] = data
+        captured.update(kwargs)
+
+    monkeypatch.setattr(dashboard.st, "dataframe", capture)
+
+    dashboard._render_portfolio_performance_table(
+        SimpleNamespace(rows=(source_row,)),
+        regular_market_hours=False,
+        pulse=None,
+        fresh_portfolios=set(),
+        key_prefix="test",
+    )
+
+    styled = captured["data"]
+    displayed = styled.data.iloc[0]
+    assert displayed["TPV"] == 187_600
+    assert displayed["Holdings"] == 127_800
+    assert displayed["Cash"] == 59_800
+    assert displayed["TPV"] == displayed["Holdings"] + displayed["Cash"]
+    assert source_row.total_portfolio_value == 187_600
+    assert source_row.holdings_market_value == 127_850
+    assert source_row.cash == 59_750
+
+    config = captured["column_config"]
+    numeric_columns = {
+        "TPV",
+        "Holdings",
+        "Cash",
+        "All-time gain/loss",
+        "Daily gain/loss",
+        "Custom gain/loss",
+        "Alpha",
+        "Beta",
+        "Observations",
+    }
+    assert config["Portfolio"]["alignment"] == "left"
+    assert all(config[column]["alignment"] == "right" for column in numeric_columns)
+    assert set(config) == {"Portfolio", *numeric_columns}
+    assert captured["key"] == "test_portfolio_gain_loss"
+    assert {"selector": "th", "props": [("color", VIOLET_COLOR)]} in styled.table_styles
 
 
 def test_comparison_defaults_to_spy_benchmark() -> None:
@@ -980,6 +1061,11 @@ def test_confirmed_cache_survives_refresh_failure_across_data_views(
         for item in overview.markdown
         if isinstance(item.value, str) and item.value.startswith('<div class="master-value-strip"')
     )
+    overview_gain_loss = next(
+        item.value
+        for item in overview.dataframe
+        if list(item.value.columns[:4]) == ["Portfolio", "TPV", "Holdings", "Cash"]
+    )
 
     assert not overview.exception
     assert set(summary["Confirmed price"]) == {150.0, 250.0}
@@ -987,12 +1073,21 @@ def test_confirmed_cache_survives_refresh_failure_across_data_views(
     assert "$4,900" in strip
     assert "$1,900" in strip
     assert "$3,000" in strip
+    assert (
+        overview_gain_loss["TPV"] == overview_gain_loss["Holdings"] + overview_gain_loss["Cash"]
+    ).all()
     assert not any("cost basis is shown" in item.value for item in overview.info)
     assert any("cached confirmed market data" in item.value for item in overview.caption)
 
     compare = viewer_app("Compare")
+    compare_gain_loss = next(
+        item.value
+        for item in compare.dataframe
+        if list(item.value.columns[:4]) == ["Portfolio", "TPV", "Holdings", "Cash"]
+    )
     assert not compare.exception
     assert compare.get("plotly_chart")
+    pd.testing.assert_frame_equal(compare_gain_loss, overview_gain_loss)
     assert not any("No market data was returned" in item.value for item in compare.info)
     assert any("cached confirmed market data" in item.value for item in compare.caption)
 

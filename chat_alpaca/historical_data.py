@@ -150,14 +150,62 @@ _SENSITIVE_FRAGMENTS = ("api_key", "apikey", "secret", "password", "authorizatio
 _NO_BARS_WARNING = re.compile(
     r"^Alpaca returned no (?:raw|split|dividend|all) daily bars for ([A-Z0-9.\-/]+)\.$"
 )
+_OPTIONAL_NORMALIZATION_WARNING = re.compile(
+    r"^(?P<symbol>[A-Z0-9.\-]+) "
+    r"(?P<bar_date>\d{4}-\d{2}-\d{2}): "
+    r"(?P<field>vwap|volume|trade_count) was invalid and normalized to None\.$",
+    re.IGNORECASE,
+)
 
 
 def _warning_applies_to_symbols(warning: object, symbols: Iterable[str]) -> bool:
     """Keep dataset warnings relevant to the symbols in the current coverage request."""
     if not isinstance(warning, str):
         return True
+    requested = set(symbols)
     match = _NO_BARS_WARNING.fullmatch(warning)
-    return match is None or match.group(1) in set(symbols)
+    if match is not None:
+        return match.group(1) in requested
+    optional_match = _OPTIONAL_NORMALIZATION_WARNING.fullmatch(warning)
+    return optional_match is None or optional_match.group("symbol").upper() in requested
+
+
+def _compact_optional_normalization_warnings(warnings: Iterable[str]) -> tuple[str, ...]:
+    """Collapse stored ancillary-field diagnostics without losing actionable warnings."""
+    retained: list[str] = []
+    observations: dict[tuple[str, str], set[date]] = {}
+    for warning in dict.fromkeys(warnings):
+        match = _OPTIONAL_NORMALIZATION_WARNING.fullmatch(warning)
+        if match is None:
+            retained.append(warning)
+            continue
+        key = (match.group("symbol").upper(), match.group("field").lower())
+        observations.setdefault(key, set()).add(date.fromisoformat(match.group("bar_date")))
+
+    field_labels = {
+        "vwap": "VWAP",
+        "volume": "volume",
+        "trade_count": "trade count",
+    }
+    for (symbol, field_name), dates in sorted(observations.items()):
+        ordered = sorted(dates)
+        count = len(ordered)
+        first = ordered[0]
+        last = ordered[-1]
+        date_range = (
+            f"on {first.month}/{first.day}/{first:%y}"
+            if count == 1
+            else (
+                f"from {first.month}/{first.day}/{first:%y} "
+                f"through {last.month}/{last.day}/{last:%y}"
+            )
+        )
+        retained.append(
+            f"Historical data note: {symbol} {field_labels[field_name]} was unavailable "
+            f"for {count} session{'s' if count != 1 else ''} {date_range}; "
+            "confirmed OHLC values remain usable."
+        )
+    return tuple(retained)
 
 
 def sanitize_request_metadata(
@@ -554,7 +602,8 @@ class SqlHistoricalDataRepository:
         frame.attrs["dataset_ids"] = tuple(sorted(chosen_datasets))
         frame.attrs["source"] = _collapsed(sources) or "none"
         frame.attrs["feed"] = _collapsed(feeds)
-        frame.attrs["warnings"] = tuple(dict.fromkeys(warnings))
+        compacted_warnings = _compact_optional_normalization_warnings(warnings)
+        frame.attrs["warnings"] = compacted_warnings
         complete = not missing_symbols and not missing_ranges
         usability = (
             "complete for the requested calculation"
@@ -570,7 +619,7 @@ class SqlHistoricalDataRepository:
             coverage_end=max(coverage_dates, default=None),
             missing_symbols=missing_symbols,
             missing_date_ranges=missing_ranges,
-            warnings=tuple(dict.fromkeys(warnings)),
+            warnings=compacted_warnings,
             freshness=freshness,
             usable=complete,
             usability=usability,

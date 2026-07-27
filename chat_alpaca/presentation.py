@@ -32,6 +32,13 @@ MARKET_CONTEXT_PERCENT_COLUMNS = (
 )
 
 
+@dataclass(frozen=True)
+class ReconciledRoundedValuation:
+    total: float | None
+    holdings: float | None
+    cash: float | None
+
+
 def nearest_hundred(value: object) -> float | None:
     """Round a display value to $100 using explicit conventional half-up behavior."""
     if value is None or pd.isna(value):
@@ -40,6 +47,54 @@ def nearest_hundred(value: object) -> float | None:
     if not numeric.is_finite():
         return None
     return float(numeric.quantize(Decimal("1E2"), rounding=ROUND_HALF_UP))
+
+
+def reconciled_rounded_valuation(
+    total: object,
+    holdings: object,
+    cash: object,
+) -> ReconciledRoundedValuation:
+    """Round a complete displayed valuation while preserving its additive identity.
+
+    Any $100 residual is assigned to the component whose adjusted display is closest
+    to its exact value. Exact ties adjust Holdings, preserving independently rounded
+    ledger Cash.
+    """
+    rounded = ReconciledRoundedValuation(
+        nearest_hundred(total),
+        nearest_hundred(holdings),
+        nearest_hundred(cash),
+    )
+    if None in (rounded.total, rounded.holdings, rounded.cash):
+        return rounded
+
+    exact_total = Decimal(str(total))
+    exact_holdings = Decimal(str(holdings))
+    exact_cash = Decimal(str(cash))
+    cent = Decimal("0.01")
+    if exact_total.quantize(cent, rounding=ROUND_HALF_UP) != (exact_holdings + exact_cash).quantize(
+        cent, rounding=ROUND_HALF_UP
+    ):
+        raise ValueError("Exact TPV must equal exact Holdings plus Cash.")
+
+    rounded_total = Decimal(str(rounded.total))
+    rounded_holdings = Decimal(str(rounded.holdings))
+    rounded_cash = Decimal(str(rounded.cash))
+    residual = rounded_total - rounded_holdings - rounded_cash
+    if residual == 0:
+        return rounded
+
+    holdings_deviation = abs((rounded_holdings + residual) - exact_holdings)
+    cash_deviation = abs((rounded_cash + residual) - exact_cash)
+    if holdings_deviation <= cash_deviation:
+        rounded_holdings += residual
+    else:
+        rounded_cash += residual
+    return ReconciledRoundedValuation(
+        float(rounded_total),
+        float(rounded_holdings),
+        float(rounded_cash),
+    )
 
 
 def retirement_date_for_horizon(as_of: date, horizon_years: int) -> date:

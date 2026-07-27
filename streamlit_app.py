@@ -90,6 +90,7 @@ from chat_alpaca.presentation import (
     matching_date_preset,
     monte_carlo_hover_text,
     nearest_hundred,
+    reconciled_rounded_valuation,
     retirement_date_for_horizon,
     sorted_hover_text,
 )
@@ -642,6 +643,17 @@ def _render_portfolio_performance_table(
         ]
     )
     stale_performance_rows = performance.pop("_stale")
+    for index, row in performance.iterrows():
+        rounded = reconciled_rounded_valuation(
+            row["TPV"],
+            row["Holdings"],
+            row["Cash"],
+        )
+        performance.loc[index, ["TPV", "Holdings", "Cash"]] = (
+            rounded.total,
+            rounded.holdings,
+            rounded.cash,
+        )
     performance_display = (
         _style_stale_values(
             performance,
@@ -665,9 +677,7 @@ def _render_portfolio_performance_table(
     performance_styler = performance_styler.format(
         {
             column: lambda value: (
-                f"${rounded:,.0f}"
-                if (rounded := nearest_hundred(value)) is not None
-                else "Unavailable"
+                f"${float(value):,.0f}" if value is not None and pd.notna(value) else "Unavailable"
             )
             for column in ("TPV", "Holdings", "Cash")
         }
@@ -689,17 +699,25 @@ def _render_portfolio_performance_table(
             "Observations",
         ],
         column_config={
-            column: st.column_config.NumberColumn(format="$%,.0f")
-            for column in (
-                "All-time gain/loss",
-                "Daily gain/loss",
-                "Custom gain/loss",
-            )
-        }
-        | {
-            "Alpha": st.column_config.NumberColumn(format="%.2f%%"),
-            "Beta": st.column_config.NumberColumn(format="%.2f"),
-            "Observations": st.column_config.NumberColumn(format="%d"),
+            "Portfolio": st.column_config.TextColumn(alignment="left"),
+            **{
+                column: st.column_config.NumberColumn(alignment="right")
+                for column in ("TPV", "Holdings", "Cash")
+            },
+            **{
+                column: st.column_config.NumberColumn(
+                    format="$%,.0f",
+                    alignment="right",
+                )
+                for column in (
+                    "All-time gain/loss",
+                    "Daily gain/loss",
+                    "Custom gain/loss",
+                )
+            },
+            "Alpha": st.column_config.NumberColumn(format="%.2f%%", alignment="right"),
+            "Beta": st.column_config.NumberColumn(format="%.2f", alignment="right"),
+            "Observations": st.column_config.NumberColumn(format="%d", alignment="right"),
         },
         key=f"{key_prefix}_portfolio_gain_loss",
     )
