@@ -110,6 +110,36 @@ h1, h2, h3 {letter-spacing: -0.035em; color: var(--ink);}
   overflow-wrap: anywhere;
   text-align: center;
 }
+.portfolio-performance-scroll {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.portfolio-performance-table {
+  width: 100%;
+  min-width: 1040px;
+  border-collapse: collapse;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.portfolio-performance-table th,
+.portfolio-performance-table td {
+  padding: .48rem .62rem;
+  border-bottom: 1px solid rgba(105, 126, 255, .15);
+  white-space: nowrap;
+}
+.portfolio-performance-table thead th {
+  color: var(--violet);
+  font-size: .78rem;
+  font-weight: 800;
+}
+.portfolio-performance-table .text-cell {text-align: left;}
+.portfolio-performance-table .numeric-cell {text-align: right;}
+.portfolio-performance-table tbody th {font-weight: 600;}
+.portfolio-performance-table tbody tr:last-child th,
+.portfolio-performance-table tbody tr:last-child td {border-bottom: 0;}
+.portfolio-performance-table .stale-value {color: var(--stale);}
 @media (max-width: 640px) {
   .st-key-master_shell {padding: .35rem .55rem .25rem;}
   .master-value-strip {grid-template-columns: minmax(0, 1fr);}
