@@ -229,43 +229,33 @@ def _daily_for_portfolio(
     symbols = sorted(
         {item.symbol for item in transactions if item.symbol and item.kind in POSITION_KINDS}
     )
-    positions = pd.DataFrame(0.0, index=calculation_index, columns=symbols)
-    cash = _empty_series(calculation_index, "cash")
+    cash_deltas = _empty_series(calculation_index, "cash")
+    position_deltas = pd.DataFrame(0.0, index=calculation_index, columns=symbols)
+    for transaction in transactions:
+        timestamp = _event_timestamp(transaction.transaction_date, calculation_index)
+        if timestamp is None:
+            continue
+        cash_deltas.loc[timestamp] += float(transaction.cash_delta)
+        if transaction.kind in POSITION_KINDS and transaction.quantity is not None:
+            direction = -1.0 if transaction.kind == "sell" else 1.0
+            position_deltas.loc[timestamp, transaction.symbol] += direction * float(
+                transaction.quantity
+            )
+    # Running daily balances are the same-day-or-later cumulative sum of each
+    # transaction's cash/position delta; a vectorized cumsum over the (days,
+    # symbols) delta matrix replaces an equivalent per-day, per-symbol scan.
+    cash = cash_deltas.cumsum().rename("cash")
+    positions = position_deltas.cumsum()
 
-    running_cash = 0.0
-    running_positions = {symbol: 0.0 for symbol in symbols}
-    cursor = 0
-    for timestamp in calculation_index:
-        while (
-            cursor < len(transactions) and transactions[cursor].transaction_date <= timestamp.date()
-        ):
-            transaction = transactions[cursor]
-            running_cash += float(transaction.cash_delta)
-            if transaction.kind in POSITION_KINDS and transaction.quantity is not None:
-                direction = -1.0 if transaction.kind == "sell" else 1.0
-                running_positions[transaction.symbol] += direction * float(transaction.quantity)
-            cursor += 1
-        cash.loc[timestamp] = running_cash
-        for symbol, quantity in running_positions.items():
-            positions.loc[timestamp, symbol] = quantity
-
-    values = cash.copy().rename("portfolio_value")
-    for timestamp in calculation_index:
-        market_value = 0.0
-        complete = True
-        for symbol in symbols:
-            quantity = positions.loc[timestamp, symbol]
-            if abs(quantity) < 1e-12:
-                continue
-            if (
-                symbol not in prices
-                or timestamp not in prices.index
-                or pd.isna(prices.loc[timestamp, symbol])
-            ):
-                complete = False
-                break
-            market_value += quantity * float(prices.loc[timestamp, symbol])
-        values.loc[timestamp] = cash.loc[timestamp] + market_value if complete else np.nan
+    # A symbol only needs an available price on days it is actually held; an
+    # unheld symbol's missing price must never mark the day incomplete, so its
+    # price contribution is masked to zero before the row-wise NaN-propagating
+    # sum (matching the prior scalar loop's early "continue" on near-zero size).
+    held = positions.abs() >= 1e-12
+    price_matrix = prices.reindex(index=calculation_index, columns=symbols)
+    contribution = positions * price_matrix.where(held, 0.0)
+    market_value = contribution.sum(axis=1, skipna=False)
+    values = (cash + market_value).rename("portfolio_value")
 
     external = _event_series(
         transactions, calculation_index, EXTERNAL_FLOW_KINDS, "external_cash_flows"
