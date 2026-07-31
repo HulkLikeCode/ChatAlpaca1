@@ -488,6 +488,40 @@ def test_partial_symbol_coverage_and_missing_dates_are_explicit(session) -> None
     assert pd.isna(result.data.loc[pd.Timestamp("2026-01-05"), "MISSING"])
 
 
+def test_coverage_frame_assigns_each_close_to_its_own_date_and_symbol(session) -> None:
+    """Pin the pivoted frame construction: each observed close must land at its exact
+    (date, symbol) cell, never transposed or bled into a neighboring column/row, and a
+    symbol with no observed bars on a date still reads back as unavailable, not zero."""
+    repository = SqlHistoricalDataRepository(session)
+    repository.persist(
+        _dataset(
+            (
+                _bar("AAA", date(2026, 1, 5), close="11"),
+                _bar("AAA", date(2026, 1, 6), close="12"),
+                _bar("BBB", date(2026, 1, 6), close="21"),
+                _bar("BBB", date(2026, 1, 7), close="23"),
+                _bar("CCC", date(2026, 1, 7), close="31"),
+            )
+        )
+    )
+
+    result = repository.coverage(
+        HistoricalRequest(("AAA", "BBB", "CCC"), date(2026, 1, 5), date(2026, 1, 7))
+    )
+    data = result.data
+
+    assert float(data.loc[pd.Timestamp("2026-01-05"), "AAA"]) == 11.0
+    assert float(data.loc[pd.Timestamp("2026-01-06"), "AAA"]) == 12.0
+    assert float(data.loc[pd.Timestamp("2026-01-06"), "BBB"]) == 21.0
+    assert float(data.loc[pd.Timestamp("2026-01-07"), "BBB"]) == 23.0
+    assert float(data.loc[pd.Timestamp("2026-01-07"), "CCC"]) == 31.0
+    assert pd.isna(data.loc[pd.Timestamp("2026-01-05"), "BBB"])
+    assert pd.isna(data.loc[pd.Timestamp("2026-01-05"), "CCC"])
+    assert pd.isna(data.loc[pd.Timestamp("2026-01-06"), "CCC"])
+    assert pd.isna(data.loc[pd.Timestamp("2026-01-07"), "AAA"])
+    assert list(data.columns) == ["AAA", "BBB", "CCC"]
+
+
 def test_symbol_required_start_excludes_pre_exposure_dates_from_missing_coverage(session) -> None:
     repository = SqlHistoricalDataRepository(session)
     repository.persist(

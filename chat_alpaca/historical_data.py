@@ -614,15 +614,27 @@ class SqlHistoricalDataRepository:
                 *(day for expected in expected_by_symbol.values() for day in expected),
             }
         )
-        frame = pd.DataFrame(index=pd.DatetimeIndex(index), columns=request.symbols, dtype=float)
+        frame_index = pd.DatetimeIndex(index)
         chosen_datasets: dict[int, MarketDataset] = {}
         freshness: dict[str, datetime | None] = {}
+        # Collect (date, symbol, close) once per observed bar and pivot in one
+        # vectorized pass instead of a scalar .loc assignment per observation,
+        # which dominates coverage() cost at hundreds of symbols x years of bars.
+        records: list[tuple[date, str, float]] = []
         for symbol, values in by_symbol.items():
             for bar_date, (bar, dataset) in values.items():
-                frame.loc[pd.Timestamp(bar_date), symbol] = float(bar.close)
+                records.append((bar_date, symbol, float(bar.close)))
                 chosen_datasets[dataset.id] = dataset
             retrievals = [dataset.retrieved_at for _, dataset in values.values()]
             freshness[symbol] = max(retrievals, default=None)
+        if records:
+            long_frame = pd.DataFrame.from_records(records, columns=["bar_date", "symbol", "close"])
+            long_frame["bar_date"] = pd.to_datetime(long_frame["bar_date"])
+            frame = long_frame.pivot(index="bar_date", columns="symbol", values="close").reindex(
+                index=frame_index, columns=request.symbols
+            )
+        else:
+            frame = pd.DataFrame(index=frame_index, columns=request.symbols, dtype=float)
         frame = frame.sort_index()
         frame.attrs["last_price_dates"] = {
             symbol: max(values) for symbol, values in by_symbol.items() if values
