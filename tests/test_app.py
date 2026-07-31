@@ -938,8 +938,7 @@ def test_compare_value_table_precedes_its_notes_and_warnings() -> None:
     table_index = next(
         index
         for index, item in enumerate(items)
-        if item.__class__.__name__ == "Markdown"
-        and "portfolio-performance-scroll" in item.value
+        if item.__class__.__name__ == "Markdown" and "portfolio-performance-scroll" in item.value
     )
     explanatory_indices = [
         index

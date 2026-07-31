@@ -533,9 +533,7 @@ def test_genuine_post_start_gap_remains_null_and_diagnostic(session) -> None:
     result = repository.coverage(request)
 
     assert pd.isna(result.data.loc[pd.Timestamp("2026-01-08"), "CAVA"])
-    assert result.missing_date_ranges == {
-        "CAVA": ((date(2026, 1, 8), date(2026, 1, 8)),)
-    }
+    assert result.missing_date_ranges == {"CAVA": ((date(2026, 1, 8), date(2026, 1, 8)),)}
     assert any("2026-01-08" in item for item in result.diagnostics)
 
 
@@ -556,9 +554,11 @@ def test_permanent_ancient_gap_is_not_retried_by_normal_refresh(session) -> None
     first = service.get(request)
     second = service.get(request)
 
-    assert first.missing_date_ranges == second.missing_date_ranges == {
-        "ABC": ((date(2026, 1, 6), date(2026, 1, 6)),)
-    }
+    assert (
+        first.missing_date_ranges
+        == second.missing_date_ranges
+        == {"ABC": ((date(2026, 1, 6), date(2026, 1, 6)),)}
+    )
     assert provider.requests == []
 
 
@@ -566,9 +566,7 @@ def test_initial_multi_symbol_fetch_is_bounded_to_one_provider_call(session) -> 
     provider = _Provider()
     service = HistoricalDataService(SqlHistoricalDataRepository(session), provider)
 
-    result = service.get(
-        HistoricalRequest(("ABC", "XYZ"), date(2026, 1, 5), date(2026, 1, 7))
-    )
+    result = service.get(HistoricalRequest(("ABC", "XYZ"), date(2026, 1, 5), date(2026, 1, 7)))
 
     assert result.usable
     assert len(provider.requests) == 1

@@ -580,15 +580,10 @@ class SqlHistoricalDataRepository:
         for (symbol, bar_date), value in selected.items():
             by_symbol[symbol][bar_date] = value
         all_expected_sessions = {
-            timestamp.date()
-            for timestamp in market_session_index(request.start, request.end)
+            timestamp.date() for timestamp in market_session_index(request.start, request.end)
         }
         expected_by_symbol = {
-            symbol: {
-                day
-                for day in all_expected_sessions
-                if day >= request.required_start(symbol)
-            }
+            symbol: {day for day in all_expected_sessions if day >= request.required_start(symbol)}
             for symbol in request.symbols
         }
         missing_symbols = tuple(
@@ -860,9 +855,7 @@ class NegativeGapCache:
 
     def __init__(self, ttl: timedelta = timedelta(hours=24)) -> None:
         self.ttl = ttl
-        self._entries: dict[
-            tuple[str, date, date, PriceAdjustment, str], datetime
-        ] = {}
+        self._entries: dict[tuple[str, date, date, PriceAdjustment, str], datetime] = {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -906,9 +899,7 @@ class NegativeGapCache:
         now: datetime,
     ) -> None:
         with self._lock:
-            self._entries[
-                self._key(symbol, start, end, adjustment, timeframe)
-            ] = now + self.ttl
+            self._entries[self._key(symbol, start, end, adjustment, timeframe)] = now + self.ttl
 
 
 class HistoricalDataService:
@@ -958,9 +949,7 @@ class HistoricalDataService:
         symbols_by_range: dict[tuple[date, date], set[str]] = {}
         for symbol in request.symbols:
             values = (
-                cached.data[symbol].dropna()
-                if symbol in cached.data
-                else pd.Series(dtype=float)
+                cached.data[symbol].dropna() if symbol in cached.data else pd.Series(dtype=float)
             )
             if values.empty:
                 fetch_start = request.required_start(symbol)

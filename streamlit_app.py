@@ -155,9 +155,7 @@ from chat_alpaca.trading import (
 )
 
 LOGGER = logging.getLogger(__name__)
-DEEP_HISTORY_PAGES = frozenset(
-    {"Overview", "Monitor", "Compare", "Forecast", "Hypothetical"}
-)
+DEEP_HISTORY_PAGES = frozenset({"Overview", "Monitor", "Compare", "Forecast", "Hypothetical"})
 
 BENCHMARKS = {
     "SPY": "S&P 500 large-cap U.S. equity benchmark ETF",
@@ -698,14 +696,8 @@ def _portfolio_performance_table_html(
             row.beta,
             row.alpha_beta_observations,
         )
-        stale = (
-            regular_market_hours
-            and pulse is not None
-            and row.portfolio not in fresh_portfolios
-        )
-        cells = [
-            f'<th scope="row" class="text-cell">{escape(formatted(values[0], "text"))}</th>'
-        ]
+        stale = regular_market_hours and pulse is not None and row.portfolio not in fresh_portfolios
+        cells = [f'<th scope="row" class="text-cell">{escape(formatted(values[0], "text"))}</th>']
         for (label, kind), value in zip(columns[1:], values[1:], strict=True):
             stale_class = (
                 " stale-value"

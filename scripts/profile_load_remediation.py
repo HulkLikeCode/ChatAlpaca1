@@ -172,9 +172,7 @@ def main() -> None:
                     source="profile_cached",
                     feed="iex",
                     timeframe="1Day",
-                    adjustment=HistoricalRequest(
-                        ("AAPL",), request_start, request_end
-                    ).adjustment,
+                    adjustment=HistoricalRequest(("AAPL",), request_start, request_end).adjustment,
                     retrieved_at=datetime.now(timezone.utc),
                     bars=tuple(
                         bar(symbol, day)
@@ -199,17 +197,11 @@ def main() -> None:
             json.dumps(
                 {
                     "repository": str(repository_root),
-                    "application_initialization_seconds": round(
-                        initialization_seconds, 6
-                    ),
+                    "application_initialization_seconds": round(initialization_seconds, 6),
                     "master_ready_seconds": round(master_ready_seconds, 6),
                     "master_acquisitions": acquisitions,
-                    "historical_repository_query_seconds": round(
-                        repository_query_seconds, 6
-                    ),
-                    "repeated_gap_refresh_seconds": round(
-                        repeated_refresh_seconds, 6
-                    ),
+                    "historical_repository_query_seconds": round(repository_query_seconds, 6),
+                    "repeated_gap_refresh_seconds": round(repeated_refresh_seconds, 6),
                     "provider_requests": len(provider.requests),
                     "provider_fetch_seconds": round(provider.fetch_seconds, 6),
                     "missing_fetch_attempts": [
