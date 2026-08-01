@@ -242,9 +242,7 @@ def test_current_valuation_can_be_complete_despite_old_historical_diagnostics() 
         {"ABC": [25.0]},
         index=pd.to_datetime(["2026-01-20"]),
     )
-    closes.attrs["diagnostics"] = (
-        "Missing daily observations for ABC: 2020-01-02.",
-    )
+    closes.attrs["diagnostics"] = ("Missing daily observations for ABC: 2020-01-02.",)
 
     report = assemble_selected_portfolio_valuation([portfolio], closes)
 

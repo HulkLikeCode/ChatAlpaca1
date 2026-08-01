@@ -111,9 +111,7 @@ def get_historical_daily_bars(
         normalize_symbol(symbol): required_start
         for symbol, required_start in (symbol_starts or {}).items()
     }
-    normalized_starts = {
-        symbol: supplied_starts.get(symbol, start) for symbol in requested_symbols
-    }
+    normalized_starts = {symbol: supplied_starts.get(symbol, start) for symbol in requested_symbols}
     request = HistoricalRequest(
         tuple(symbols),
         start,

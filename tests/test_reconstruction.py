@@ -236,6 +236,39 @@ def test_positions_opened_and_closed_mid_period_do_not_require_prices_while_flat
     assert result.missing_symbols == ()
 
 
+def test_closed_symbol_missing_price_never_masks_a_second_still_held_symbol() -> None:
+    """Pin the vectorized held/unheld price mask: one flat symbol's missing price on a
+    day must never suppress incompleteness caused by a different, still-held symbol's
+    missing price on that same day, and same-day multi-symbol transactions must apply
+    in a single cumulative step regardless of processing order."""
+    portfolio = Portfolio(id=1, name="Two symbols", cash=Decimal("0"))
+    portfolio.transactions = [
+        _transaction(1, date(2026, 1, 2), "transfer", "100"),
+        _transaction(2, date(2026, 1, 2), "buy", "-20", symbol="ABC", quantity="2", price="10"),
+        _transaction(3, date(2026, 1, 2), "buy", "-30", symbol="XYZ", quantity="3", price="10"),
+        _transaction(4, date(2026, 1, 6), "sell", "24", symbol="ABC", quantity="2", price="12"),
+    ]
+    coverage = _coverage(
+        {"ABC": [10, 11, None], "XYZ": [10, None, 12]},
+        ["2026-01-02", "2026-01-05", "2026-01-06"],
+    )
+
+    result = reconstruct_from_coverage(
+        [portfolio], _request(1, start=date(2026, 1, 2), end=date(2026, 1, 6)), coverage
+    )
+    daily = result.portfolios[1].daily
+
+    assert daily.positions["ABC"].tolist() == [2, 2, 0]
+    assert daily.positions["XYZ"].tolist() == [3, 3, 3]
+    # Day 1: both symbols held and priced, complete.
+    assert daily.portfolio_value.iloc[0] == pytest.approx(50 + 20 + 30)
+    # Day 2: XYZ (held) is missing its price, so the day is incomplete despite ABC pricing.
+    assert pd.isna(daily.portfolio_value.iloc[1])
+    # Day 3: ABC is flat (closed on day 2), so its missing price must not mask
+    # completeness; XYZ (held) is priced again, so the day is complete.
+    assert daily.portfolio_value.iloc[2] == pytest.approx((100 - 20 - 30 + 24) + 3 * 12)
+
+
 def test_missing_held_price_is_unknown_not_zero_and_invalidates_common_date() -> None:
     portfolio = Portfolio(id=1, name="Missing", cash=Decimal("0"))
     portfolio.transactions = [

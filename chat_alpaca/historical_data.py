@@ -580,15 +580,10 @@ class SqlHistoricalDataRepository:
         for (symbol, bar_date), value in selected.items():
             by_symbol[symbol][bar_date] = value
         all_expected_sessions = {
-            timestamp.date()
-            for timestamp in market_session_index(request.start, request.end)
+            timestamp.date() for timestamp in market_session_index(request.start, request.end)
         }
         expected_by_symbol = {
-            symbol: {
-                day
-                for day in all_expected_sessions
-                if day >= request.required_start(symbol)
-            }
+            symbol: {day for day in all_expected_sessions if day >= request.required_start(symbol)}
             for symbol in request.symbols
         }
         missing_symbols = tuple(
@@ -619,15 +614,27 @@ class SqlHistoricalDataRepository:
                 *(day for expected in expected_by_symbol.values() for day in expected),
             }
         )
-        frame = pd.DataFrame(index=pd.DatetimeIndex(index), columns=request.symbols, dtype=float)
+        frame_index = pd.DatetimeIndex(index)
         chosen_datasets: dict[int, MarketDataset] = {}
         freshness: dict[str, datetime | None] = {}
+        # Collect (date, symbol, close) once per observed bar and pivot in one
+        # vectorized pass instead of a scalar .loc assignment per observation,
+        # which dominates coverage() cost at hundreds of symbols x years of bars.
+        records: list[tuple[date, str, float]] = []
         for symbol, values in by_symbol.items():
             for bar_date, (bar, dataset) in values.items():
-                frame.loc[pd.Timestamp(bar_date), symbol] = float(bar.close)
+                records.append((bar_date, symbol, float(bar.close)))
                 chosen_datasets[dataset.id] = dataset
             retrievals = [dataset.retrieved_at for _, dataset in values.values()]
             freshness[symbol] = max(retrievals, default=None)
+        if records:
+            long_frame = pd.DataFrame.from_records(records, columns=["bar_date", "symbol", "close"])
+            long_frame["bar_date"] = pd.to_datetime(long_frame["bar_date"])
+            frame = long_frame.pivot(index="bar_date", columns="symbol", values="close").reindex(
+                index=frame_index, columns=request.symbols
+            )
+        else:
+            frame = pd.DataFrame(index=frame_index, columns=request.symbols, dtype=float)
         frame = frame.sort_index()
         frame.attrs["last_price_dates"] = {
             symbol: max(values) for symbol, values in by_symbol.items() if values
@@ -860,9 +867,7 @@ class NegativeGapCache:
 
     def __init__(self, ttl: timedelta = timedelta(hours=24)) -> None:
         self.ttl = ttl
-        self._entries: dict[
-            tuple[str, date, date, PriceAdjustment, str], datetime
-        ] = {}
+        self._entries: dict[tuple[str, date, date, PriceAdjustment, str], datetime] = {}
         self._lock = threading.Lock()
 
     @staticmethod
@@ -906,9 +911,7 @@ class NegativeGapCache:
         now: datetime,
     ) -> None:
         with self._lock:
-            self._entries[
-                self._key(symbol, start, end, adjustment, timeframe)
-            ] = now + self.ttl
+            self._entries[self._key(symbol, start, end, adjustment, timeframe)] = now + self.ttl
 
 
 class HistoricalDataService:
@@ -958,9 +961,7 @@ class HistoricalDataService:
         symbols_by_range: dict[tuple[date, date], set[str]] = {}
         for symbol in request.symbols:
             values = (
-                cached.data[symbol].dropna()
-                if symbol in cached.data
-                else pd.Series(dtype=float)
+                cached.data[symbol].dropna() if symbol in cached.data else pd.Series(dtype=float)
             )
             if values.empty:
                 fetch_start = request.required_start(symbol)
