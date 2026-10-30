@@ -264,7 +264,19 @@ def _prepare_returns(
 
 
 def _distribution(values: np.ndarray) -> dict[str, object]:
-    counts, edges = np.histogram(values, bins=min(20, max(5, round(np.sqrt(len(values))))))
+    bins = min(20, max(5, round(np.sqrt(len(values)))))
+    lowest = float(values.min())
+    highest = float(values.max())
+    span = highest - lowest
+    # Outcomes that are identical, or differ only by floating-point noise, leave
+    # too narrow a span to cut into distinct bin edges, so widen it before
+    # binning rather than letting NumPy reject the range.
+    if not np.isfinite(span) or span <= max(abs(lowest), abs(highest), 1.0) * 1e-9:
+        padding = max(abs(highest) * 1e-6, 0.5)
+        histogram_range = (lowest - padding, highest + padding)
+    else:
+        histogram_range = (lowest, highest)
+    counts, edges = np.histogram(values, bins=bins, range=histogram_range)
     return {
         "count": int(len(values)),
         "minimum": float(values.min()),

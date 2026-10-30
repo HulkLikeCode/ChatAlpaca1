@@ -4,6 +4,7 @@ import json
 import os
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
@@ -32,6 +33,7 @@ from chat_alpaca.scenarios import ScenarioType
 from chat_alpaca.theme import THEME_CSS, VIOLET_COLOR, purple_header_table
 from streamlit_app import cached_historical_data, dollars
 
+APP_FILE = str(Path(__file__).resolve().parent.parent / "streamlit_app.py")
 SELECT_PORTFOLIO_OPTION = "__select_portfolio__"
 
 
@@ -148,7 +150,7 @@ def test_dollars_preserves_whole_dollar_formatting(value: object, expected: str)
 
 
 def viewer_app(page: str = "Overview") -> AppTest:
-    app = AppTest.from_file("streamlit_app.py", default_timeout=30)
+    app = AppTest.from_file(APP_FILE, default_timeout=30)
     app.session_state["access_role"] = "user"
     app.session_state["active_page"] = page
     return app.run()
@@ -229,7 +231,7 @@ def test_unauthenticated_app_only_renders_login(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("USER_PASSWORD", "user-test-password")
     get_settings.cache_clear()
     try:
-        app = AppTest.from_file("streamlit_app.py", default_timeout=30)
+        app = AppTest.from_file(APP_FILE, default_timeout=30)
         app.session_state["active_page"] = "Manage"
         app.run()
     finally:
@@ -257,7 +259,7 @@ def test_password_selects_the_expected_permission_role(
     monkeypatch.setenv("USER_PASSWORD", "user-test-password")
     get_settings.cache_clear()
     try:
-        app = AppTest.from_file("streamlit_app.py", default_timeout=30)
+        app = AppTest.from_file(APP_FILE, default_timeout=30)
         app.session_state["active_page"] = "Manage"
         app.run()
         app.text_input[0].set_value(password)
@@ -267,7 +269,7 @@ def test_password_selects_the_expected_permission_role(
 
     assert app.session_state["access_role"] == expected_role
     assert ("transaction_target" in [item.key for item in app.selectbox]) is has_admin_controls
-    trade_app = AppTest.from_file("streamlit_app.py", default_timeout=30)
+    trade_app = AppTest.from_file(APP_FILE, default_timeout=30)
     trade_app.session_state["access_role"] = expected_role
     trade_app.session_state["active_page"] = "Trade"
     trade_app.run()
@@ -702,7 +704,7 @@ def test_incomplete_data_warnings_are_presented_without_credentials() -> None:
 
 
 def test_phase_2_owner_manage_controls_render() -> None:
-    app = AppTest.from_file("streamlit_app.py", default_timeout=30)
+    app = AppTest.from_file(APP_FILE, default_timeout=30)
     app.session_state["owner_authenticated"] = True
     app.session_state["active_page"] = "Manage"
     app.run()
@@ -744,7 +746,7 @@ def test_phase_2_owner_manage_controls_render() -> None:
 
 
 def test_manage_targets_follow_single_master_portfolio_and_blank_for_multiple() -> None:
-    app = AppTest.from_file("streamlit_app.py", default_timeout=30)
+    app = AppTest.from_file(APP_FILE, default_timeout=30)
     app.session_state["owner_authenticated"] = True
     app.session_state["active_page"] = "Manage"
     app.run()
@@ -779,7 +781,7 @@ def test_manage_targets_follow_single_master_portfolio_and_blank_for_multiple() 
 
 
 def test_add_transaction_customizes_fields_and_validates_trade_symbols() -> None:
-    app = AppTest.from_file("streamlit_app.py", default_timeout=30)
+    app = AppTest.from_file(APP_FILE, default_timeout=30)
     app.session_state["owner_authenticated"] = True
     app.session_state["active_page"] = "Manage"
     app.run()
